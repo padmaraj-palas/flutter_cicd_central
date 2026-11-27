@@ -282,7 +282,7 @@ bash ~/ci/flutter-cicd-central/host/macos/install-agent.sh \
   "$HOME/jenkins-agent"
 ```
 
-Use the same tested arguments. The installer validates settings, refuses unrelated service files, captures `PATH`, Java and `DEVELOPER_DIR`, and writes `~/Library/LaunchAgents/local.flutter-ci.flutter-mac-01.plist`. Include native Flutter, Ruby/Bundler, Python, Git and optional CocoaPods binaries in its captured `PATH`. Reinstall after moving tools or the central checkout/scripts.
+Use the same tested arguments. The installer validates settings, refuses unrelated service files, captures `PATH`, Java and `DEVELOPER_DIR`, and writes `~/Library/LaunchAgents/local.flutter-ci.flutter-mac-01.plist`. Include native Flutter, Ruby/Bundler, Python, Git and optional CocoaPods binaries in its captured `PATH`. The installer copies the launcher into the login account’s Application Support directory using the node name as the executable name. Rerun the installer after changing the launcher or moving the required tools.
 
 ```bash
 launchctl print "gui/$(id -u)/local.flutter-ci.flutter-mac-01" | grep -E "state|pid"
@@ -296,6 +296,15 @@ launchctl bootout "gui/$(id -u)/local.flutter-ci.flutter-mac-01"
 ```
 
 This is a login service, not a pre-login boot service. Online status only proves connection; compilation/signing still needs real builds. The native adapter changes only disposable Runner settings/plists. `IOS_SCHEME` selects an existing shared scheme; custom targets/extensions need a central adapter, and unsupported layouts must be reported rather than removing app features.
+
+<a id="local-counter"></a>
+### Counter under the existing Mac login
+
+For a single-Mac installation running trusted app code, register a second permanent node named `flutter-counter-01`. Give it one exclusive executor, the label `flutter-counter`, inbound WebSocket launch and a distinct remote root such as `$HOME/ci/counter-agent/work` (enter the expanded absolute path in Jenkins). Keep the app build agent on its own label. Both agents run under the same macOS account, so processes running app code have that account's access to the counter database and the controller home.
+
+The counter's user LaunchAgent runs the same `start-agent.sh` as the build agent with its own node name, secret file and work directory. In the counter service's `EnvironmentVariables`, set `CI_BUILD_COUNTER_DB` to the absolute path of `$HOME/ci/counter-agent/state/build-numbers.sqlite3`. Use the existing Java 21 and Python 3.10+ on its PATH. Store the connection secret outside the work directory with mode 600. Start the service at login and confirm **flutter-counter-01 → Online** before [initializing the app's build-number floor](CONFIGURATION.md#versioning). See the [local installation record](MACOS_SETUP_JOURNAL.md#local-counter).
+
+In **System Settings → General → Login Items & Extensions**, the Mac and counter agents use the executable names `flutter-mac-01` and `flutter-counter-01`. Each launcher fetches the matching Remoting jar from the local controller and runs Java. The controller launches Temurin Java directly, so macOS can list it under **Eclipse Foundation, Inc.**
 
 <a id="mac-docker"></a>
 ## macOS: add Android and Web containers

@@ -24,7 +24,7 @@ The controller and agent exchanged local HTTP requests, including an HTTP 101 We
 
 ## Capture scope and limitations
 
-The ledger contains **213 external HTTP responses**, **19 local HTTP requests**, **3 attempts without an HTTP response**, and **1 controller request stopped before connection**. Times are local to Dubai. For downloads, time marks the start of a hop. A 3xx and its subsequent destination appear separately. HTTP 000 is not a server response.
+The ledger contains **213 external HTTP responses**, **55 loopback TCP requests**, **4 local Docker Unix-socket requests**, **3 attempts without an HTTP response**, and **1 controller request stopped before connection**. Times are local to Dubai. For downloads, time marks the start of a hop. A 3xx and its subsequent destination appear separately. HTTP 000 is not a server response.
 
 Explicit downloads used a one-hop HTTPS client with curl configuration and automatic retries disabled. Jenkins’ server-side access log captured local requests. A temporary JVM proxy selector recorded and deferred standard Java external HTTP intents during controller provisioning. This is an application-level capture. It does not measure unrelated macOS/MDM traffic, OS certificate validation, DNS packets, or clients that bypass those observation points. Offline Flutter verification and Xcode first-launch installation ran with outbound IP denied for the command and its child processes. The capture cannot attribute independent Apple system-daemon activity. Headers, credentials, response bodies, query values and signed release-asset identifiers are excluded.
 
@@ -270,3 +270,57 @@ Package managers or SDK data already cached in an archive can change which calls
 | 234 | 11:58:10 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Repeat the agent prerequisite check after local Xcode installation (passed) |
 | 235 | 12:00:10 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain CSRF protection for an authenticated change |
 | 236 | 12:00:10 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Finish provisioning and close setup access logging |
+
+### Counter setup under the existing login
+
+All 14 requests contacted the existing loopback controller. The provisioning client logged its API calls, and a temporary server-side observer recorded the agent jar download and WebSocket connection sequence.
+
+| # | Time (UTC+4) | Scope | Method | Destination | Path | Outcome | Purpose |
+| ---: | --- | --- | --- | --- | --- | --- | --- |
+| 237 | 12:49:03 | Loopback | GET | `127.0.0.1:8080` | `/queue/api/json` | 200 | Check for queued work before enabling the counter |
+| 238 | 12:49:03 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check existing nodes and labels |
+| 239 | 12:49:03 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain CSRF crumb for a local setup request |
+| 240 | 12:49:03 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Start time-limited observation of agent connection requests |
+| 241 | 12:49:04 | Loopback | GET | `127.0.0.1:8080` | `/computer/flutter-counter-01/config.xml` | 404 | Check for or verify the counter node definition |
+| 242 | 12:49:04 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain CSRF crumb for a local setup request |
+| 243 | 12:49:04 | Loopback | POST | `127.0.0.1:8080` | `/computer/doCreateItem` | 302 | Create the exclusive counter node |
+| 244 | 12:49:04 | Loopback | GET | `127.0.0.1:8080` | `/computer/flutter-counter-01/config.xml` | 200 | Check for or verify the counter node definition |
+| 245 | 12:49:04 | Loopback | GET | `127.0.0.1:8080` | `/computer/flutter-counter-01/jenkins-agent.jnlp` | 200 | Retrieve the inbound node credential into its protected file |
+| 246 | 12:49:04 | Loopback | GET | `127.0.0.1:8080` | `/jnlpJars/agent.jar` | 200 | Download matching Jenkins Remoting runtime |
+| 247 | 12:49:05 | Loopback | GET | `127.0.0.1:8080` | `/login` | 200 | Check controller availability during agent connection |
+| 248 | 12:49:05 | Loopback | GET | `127.0.0.1:8080` | `/wsagents/` | 101 | Upgrade the counter agent connection to WebSocket |
+| 249 | 12:49:37 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain CSRF crumb for a local setup request |
+| 250 | 12:49:37 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Verify reservations and retries on the live counter agent |
+
+### Agent launcher naming and local job checks
+
+The agent migration and subsequent branch correction used the existing loopback Jenkins controller. A separate Docker Desktop readiness check used four HTTP GETs over its local Unix socket. The daemon and build-image inspection returned 200. The two cache-volume inspections returned 404. These Docker API calls require no TCP firewall rule. The Git branch correction used only saved job settings.
+
+| # | Time (UTC+4) | Scope | Method | Destination | Path | Outcome | Purpose |
+| ---: | --- | --- | --- | --- | --- | --- | --- |
+| 251 | 12:54:38 | Loopback | GET | `127.0.0.1:8080` | `/queue/api/json` | 200 | Check for queued work before reloading agents |
+| 252 | 12:54:38 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 253 | 12:54:38 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain a CSRF crumb for a local maintenance request |
+| 254 | 12:54:38 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Set up or check the temporary observer for agent HTTP requests |
+| 255 | 12:54:39 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 256 | 12:55:52 | Loopback | GET | `127.0.0.1:8080` | `/queue/api/json` | 200 | Check for queued work before reloading agents |
+| 257 | 12:55:52 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 258 | 12:55:52 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain a CSRF crumb for a local maintenance request |
+| 259 | 12:55:52 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Set up or check the temporary observer for agent HTTP requests |
+| 260 | 12:55:52 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 261 | 12:55:52 | Loopback | GET | `127.0.0.1:8080` | `/jnlpJars/agent.jar` | 200 | Download the matching agent runtime after reload |
+| 262 | 12:55:53 | Loopback | GET | `127.0.0.1:8080` | `/login` | 200 | Check controller availability during reconnection |
+| 263 | 12:55:53 | Loopback | GET | `127.0.0.1:8080` | `/wsagents/` | 101 | Upgrade the reconnected agent to WebSocket |
+| 264 | 12:55:54 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 265 | 12:55:55 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 266 | 12:55:58 | Loopback | GET | `127.0.0.1:8080` | `/jnlpJars/agent.jar` | 200 | Download the matching agent runtime after reload |
+| 267 | 12:55:58 | Loopback | GET | `127.0.0.1:8080` | `/login` | 200 | Check controller availability during reconnection |
+| 268 | 12:55:58 | Loopback | GET | `127.0.0.1:8080` | `/wsagents/` | 101 | Upgrade the reconnected agent to WebSocket |
+| 269 | 12:56:00 | Loopback | GET | `127.0.0.1:8080` | `/computer/api/json` | 200 | Check agent availability and executors |
+| 270 | 13:03:30 | Loopback | GET | `127.0.0.1:8080` | `/crumbIssuer/api/json` | 200 | Obtain a CSRF crumb for a local maintenance request |
+| 271 | 13:03:30 | Loopback | POST | `127.0.0.1:8080` | `/scriptText` | 200 | Save the confirmed central Git branch on the existing job |
+| 272 | 13:03:30 | Loopback | GET | `127.0.0.1:8080` | `/job/test/config.xml` | 200 | Read back the corrected job branches |
+| 273 | — | Unix socket | GET | Docker Desktop | `/_ping` | 200 | Check that Docker Desktop is running |
+| 274 | — | Unix socket | GET | Docker Desktop | `/images/flutter-ci:1.0/json` | 200 | Check that the web build image exists |
+| 275 | — | Unix socket | GET | Docker Desktop | `/volumes/flutter-pub-cache` | 404 | Check whether the worker Pub cache exists |
+| 276 | — | Unix socket | GET | Docker Desktop | `/volumes/flutter-ndk-cache` | 404 | Check whether the worker NDK cache exists |

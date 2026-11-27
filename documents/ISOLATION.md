@@ -25,6 +25,8 @@ to reviewed app branches.
 <a id="counter-agent"></a>
 ## Provision the trusted counter agent
 
+For a local installation where the app and counter share one macOS login, see the [single-Mac counter setup](SETUP_MACOS.md#local-counter). App code running under that login can access the counter and controller files. The production topology below separates those permissions.
+
 The same Linux counter VM works with Linux, Windows/WSL and Mac controllers. Install
 Git, Java compatible with the controller (the packaged controller uses Java 21),
 Python 3.10+ with SQLite, and a service account such as `flutter-counter`. Give the

@@ -108,9 +108,9 @@ launchctl bootout "gui/$(id -u)/local.flutter-ci.jenkins"
 LaunchAgents start at user login, persist after terminal close, and stop on logout.
 They do not provide startup before login; that requires a separately configured
 LaunchDaemon under a dedicated CI user. Keep the repository in a stable path such as
-`~/ci/flutter-cicd-central`, outside Desktop/Documents/Downloads. The agent installer
-captures the launcher path and shell PATH; reinstall it after moving that path or
-changing the required tool locations.
+`~/ci/flutter-cicd-central`, outside Desktop/Documents/Downloads. The agent installer copies the launcher under the Jenkins node name and captures
+the shell PATH. Reinstall it after updating the launcher script or changing the
+required tool locations.
 
 ### Consistent, protected backups
 

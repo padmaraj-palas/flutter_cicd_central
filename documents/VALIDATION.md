@@ -4,6 +4,10 @@ Historical results below describe their dated revisions, not current host health
 Original commands are updated where files moved; counts still describe the original
 runs. No current setup/integration result should be inferred from these records.
 
+## Same-login Mac counter, 2026-11-27
+
+The local Jenkins counter node connected over WebSocket with one exclusive executor. A disposable SQLite stream exercised from the live agent returned 41, 41 and 42 across a reservation, its retry and a new run. After the two agent launchers were renamed, both reconnected over WebSocket and macOS Background Task Management reported each requested node name enabled. Real app initialization requires the app’s historical floor. [Setup journal](MACOS_SETUP_JOURNAL.md#local-counter)
+
 ## Local macOS controller and iOS agent, 2026-11-27
 
 Jenkins 2.568.3 loaded all 60 pinned plugins. The local controller reported zero executors and an online exclusive Mac agent with one executor. The agent passed the host prerequisite check for Flutter 3.47.0 after Xcode first-launch setup. A disposable unsigned iOS debug app compiled on the host. The [setup journal](MACOS_SETUP_JOURNAL.md) records the conditions and remaining production checks. The [HTTP ledger](MACOS_SETUP_HTTP.md) records the observed network scope.

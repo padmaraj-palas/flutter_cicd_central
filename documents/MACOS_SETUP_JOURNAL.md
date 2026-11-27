@@ -25,4 +25,24 @@
 - **Jenkins** listens at `http://127.0.0.1:8080/`. The username is `flutter-cicd-admin`. The generated password is in the local, mode-600 file `~/ci/jenkins/jenkins_home/secrets/local-admin-password`. Keep its contents out of infrastructure tickets.
 - **Services** are the current macOS user's LaunchAgents `local.flutter-ci.jenkins` and `local.flutter-ci.flutter-mac-01`. They start at user login. Inspect their state with `launchctl print "gui/$(id -u)/local.flutter-ci.jenkins"` and the corresponding agent label. Logs are in `~/Library/Logs/<service-label>/`.
 - **Agent** name `flutter-mac-01`, label `flutter-macos`, one exclusive executor. Its work directory is `~/ci/mac-agent/work`. The service PATH selects Flutter, Ruby, Python and Java from `~/ci`. The repository's frozen native iOS Ruby dependencies are installed. The signed Jenkins update center is cached locally.
-- **Production scope** covers more than this local installation. The controller and agent here use the same Mac login, so code run as that agent can access controller files owned by that account. Use the [production isolation topology](ISOLATION.md) before building repositories under separate trust or enabling signing. The dedicated Linux counter, target app job, app credentials, release signing and store upload were outside this Mac setup. Apps with a Podfile may additionally need CocoaPods. The recorded compile used a disposable app and the preflight used the live agent. A full app Pipeline and signed release remain unverified.
+- **Production scope** covers more than this local installation. The controller and agent here use the same Mac login, so code run as that agent can access controller files owned by that account. Use the [production isolation topology](ISOLATION.md) before building repositories under separate trust or enabling signing. The initial controller/agent installation covered local build prerequisites. The same-login counter was installed in the follow-up below. Target app credentials, release signing and a store upload require separate provisioning. Apps with a Podfile may additionally need CocoaPods. The recorded compile used a disposable app and the preflight used the live agent. A full app Pipeline and signed release remain unverified.
+
+<a id="local-counter"></a>
+## Counter agent under the existing login, 27 November 2026
+
+1. Checked the existing local installation, queue and Jenkins nodes. Found the Mac build agent, an empty queue and an unused counter node name, label, service path and state directory.
+2. Created the permanent inbound node `flutter-counter-01` with one exclusive executor and label `flutter-counter`. Jenkins returned 404 on the initial node lookup, then 302 on creation and 200 on verification. Saved its own connection secret in a mode-600 file outside its workspace.
+3. Registered the user LaunchAgent `local.flutter-ci.flutter-counter-01` under the current login. It uses the existing Java, Python and agent launcher. Its workspace is `~/ci/counter-agent/work` and its persistent database setting points to `~/ci/counter-agent/state/build-numbers.sqlite3`. The launcher fetched the Remoting jar from loopback Jenkins and opened a WebSocket (HTTP 101).
+4. Ran the repository's allocator through the online Jenkins agent using a temporary SQLite database in the state directory. A reservation from floor 40 returned 41, a retry returned 41, and the next run returned 42. The test removed its temporary database. Initialize the actual app stream using its last distributed number before its first build.
+
+Both agents use one Mac login. Code run by the build agent has that login's access to the controller and counter files. The separate node provides scheduling and persistent state for trusted local builds.
+
+## Agent names in macOS background activity, 27 November 2026
+
+The macOS Background Task Management database initially listed both agent launchers as `bash`. It identified the controller’s Java binary as signed by Eclipse Foundation, Inc. Checked the queue and agent executors, backed up the agent plists and changed each registration to invoke an executable named for its own Jenkins node. Both agent environments, workspaces and credentials were preserved.
+
+The first immediate reload returned launchd error 5 while the old registration was unloading. Waiting for unloading and retrying allowed both services to start. Local Jenkins reported both agents online, and the final macOS registrations showed **flutter-mac-01** and **flutter-counter-01**, both enabled and allowed. The controller retained its Eclipse Foundation publisher attribution.
+
+## Web build counter, 27 November 2026
+
+Web build #3 stopped during build number reservation because the counter database had not been initialized. The operator confirmed 3 as the last distributed web build number. Initialized the web counter for the configured app repository and project directory. A local SQLite integrity check passed, and the saved counter read back as 3 with zero reservations. The next reservation will be 4. This step used local files and made no HTTP requests.

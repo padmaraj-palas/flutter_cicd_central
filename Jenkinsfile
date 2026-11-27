@@ -60,8 +60,9 @@ def checkoutSources() {
     }
 }
 def linuxWorker(String runner, String action, String platform = '') {
+    def buildNumber = platform ? env."${platform.toUpperCase()}_BUILD_NUMBER" : ''
     withEnv(["CI_RUNNER=${runner}", "CI_ACTION=${action}", "CI_PLATFORM=${platform}",
-             "CI_APP_BUILD_NUMBER=${env[platform.toUpperCase() + '_BUILD_NUMBER'] ?: ''}"]) {
+             "CI_APP_BUILD_NUMBER=${buildNumber ?: ''}"]) {
         sh 'bash "$CI_ROOT/scripts/linux-worker.sh" "$CI_RUNNER"'
     }
 }
@@ -317,7 +318,7 @@ pipeline {
                                 def pair = line.split('=', 2)
                                 if (pair.size() != 2 || !(pair[0] in ['WEB_BUILD_NUMBER', 'ANDROID_BUILD_NUMBER', 'IOS_BUILD_NUMBER']) ||
                                     !(pair[1] ==~ /[1-9][0-9]{0,9}/)) { error('Invalid build-number reservation') }
-                                env[pair[0]] = pair[1]
+                                env."${pair[0]}" = pair[1]
                                 echo "Reserved ${pair[0]}=${pair[1]}"
                             }
                         }
