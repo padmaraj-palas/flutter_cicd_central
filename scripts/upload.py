@@ -7,6 +7,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from build_metadata import verify_artifact_hash
+from reserve_builds import reservation_run_id
+from project_layout import flutter_directory
 from upload_settings import android_artifact_type, validate
 
 CENTRAL = Path(__file__).resolve().parents[1]
@@ -21,11 +24,11 @@ def artifact_path(project, values, platform):
     root = root.resolve()
     if root == CENTRAL or root.is_relative_to(CENTRAL) or CENTRAL.is_relative_to(root):
         raise ValueError("Upload checkout must be separate from central tooling.")
-    environment, mode = values.get("ENVIRONMENT"), values.get("BUILD_MODE")
-    if environment not in ("testing", "staging", "production") or mode not in ("debug", "release"):
-        raise ValueError("Invalid upload environment or build mode.")
-    folder = root / "build" / "ci" / environment / mode / platform
-    suffix = android_artifact_type(values) if platform == "android" else "ipa"
+    mode = values.get("BUILD_MODE")
+    if mode not in ("debug", "release"):
+        raise ValueError("Invalid upload build mode.")
+    folder = root / "build" / "ci" / mode / platform
+    suffix = android_artifact_type(values) if platform == "android" else ("zip" if platform == "web" else "ipa")
     artifact = folder / f"app.{suffix}"
     marker = folder / "SUCCESS"
     for path in (artifact, marker):
@@ -33,8 +36,8 @@ def artifact_path(project, values, platform):
             raise ValueError("Upload artifacts must not use symlinks or escape the checkout.")
         if not path.is_file() or not path.stat().st_size:
             raise ValueError("Upload requires a nonempty artifact and SUCCESS marker.")
-    if marker.read_text(encoding="utf-8") != f"{environment} {mode} {platform}\n":
-        raise ValueError("SUCCESS marker does not match this environment, mode and platform.")
+    if marker.read_text(encoding="utf-8") != f"{mode} {platform}\n":
+        raise ValueError("SUCCESS marker does not match this build mode and platform.")
     return artifact
 
 
@@ -55,6 +58,36 @@ def credential_file(environ, key):
     return str(path.resolve())
 
 
+def verify_publication_provenance(artifact, platform, values, require_gate=True):
+    if require_gate and values.get("CI_PUBLICATION_ALLOWED") != "true":
+        raise ValueError("Native uploads must run inside the Jenkins ordered publication gate.")
+    reservation_run_id(values)
+    number = values.get(platform.upper() + "_BUILD_NUMBER", "")
+    if not number.isdigit() or not 1 <= int(number) <= 2100000000:
+        raise ValueError("Native upload requires its reserved platform build number.")
+    metadata = artifact.with_name("BUILD.json")
+    if metadata.is_symlink() or not metadata.resolve().is_relative_to(artifact.parent.resolve()):
+        raise ValueError("Native upload metadata must stay beside the verified artifact.")
+    try:
+        data = json.loads(metadata.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        raise ValueError("Native uploads require valid BUILD.json provenance.") from None
+    verify_artifact_hash(artifact, data)
+    expected_id = values.get("ANDROID_APPLICATION_ID" if platform == "android" else "IOS_BUNDLE_ID", "")
+    verified = data.get("verified", {})
+    if (not isinstance(verified, dict) or verified.get("application_id") != expected_id
+            or not expected_id or verified.get("app_version") != data.get("app_version")
+            or verified.get("build_number") != number
+            or not isinstance(verified.get("signature"), dict)
+            or verified["signature"].get("status") != "verified"):
+        raise ValueError("Native upload requires verified final artifact identity, version, build number and signature.")
+    expected = dict(platform=platform, build_mode=values["BUILD_MODE"],
+                    build_number=number, reservation_token=values["CI_RESERVATION_TOKEN"],
+                    app_commit=values.get("APP_COMMIT", ""))
+    if not isinstance(data, dict) or any(data.get(key) != value for key, value in expected.items()):
+        raise ValueError("Native artifact provenance does not match the ordered publication reservation.")
+
+
 def upload(project, platform, environ=None):
     environ = os.environ if environ is None else environ
     values = validate(environ)
@@ -64,7 +97,9 @@ def upload(project, platform, environ=None):
     if destination == "none":
         print(f"{platform}: upload disabled.")
         return
+    project = flutter_directory(project, environ.get("FLUTTER_PROJECT_DIR", "."))
     artifact = artifact_path(project, values, platform)
+    verify_publication_provenance(artifact, platform, values)
     binding = {"firebase": "FIREBASE_CREDENTIALS_FILE", "google": "GOOGLE_PLAY_CREDENTIALS_FILE", "appstore": "APPSTORE_API_KEY_FILE"}[destination]
     credential = credential_file(environ, binding)
     with tempfile.TemporaryDirectory(prefix="central-upload-") as temporary:
@@ -93,7 +128,7 @@ def upload(project, platform, environ=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("validate", "upload"))
+    parser.add_argument("action", choices=("validate", "verify", "upload"))
     parser.add_argument("--project")
     parser.add_argument("--platform", choices=("android", "ios", "web"))
     args = parser.parse_args()
@@ -101,6 +136,13 @@ def main():
         if args.action == "validate":
             validate(os.environ)
             print("Upload settings validated.")
+        elif args.action == "verify":
+            if not args.project or args.platform not in ("android", "ios"):
+                raise ValueError("verify requires --project and a native --platform.")
+            values = validate(os.environ)
+            project = flutter_directory(args.project, os.environ.get("FLUTTER_PROJECT_DIR", "."))
+            verify_publication_provenance(artifact_path(project, values, args.platform), args.platform, values, require_gate=False)
+            print("Native upload provenance verified; publishing is not authorized by this check.")
         else:
             if not args.project or not args.platform:
                 raise ValueError("upload requires --project and --platform.")

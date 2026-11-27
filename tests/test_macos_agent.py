@@ -2,7 +2,6 @@
 """Mac agent ownership and secret handling, tested without Jenkins or macOS."""
 import contextlib
 import io
-import json
 import os
 from pathlib import Path
 import sys
@@ -39,7 +38,7 @@ class AgentClient:
 
 class AgentTests(unittest.TestCase):
     def setUp(self):
-        self.config = json.loads((REPO / "automation/answers.example.json").read_text(encoding="utf-8-sig"))
+        self.config = {"project_id": "fixture", "parameters": {"MACOS_AGENT_LABEL": "fixture-macos"}}
 
     def test_owned_node_secret_saved_without_output_and_owner_only(self):
         client = AgentClient(self.config)

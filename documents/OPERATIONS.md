@@ -11,55 +11,48 @@ node names and volume names with the values used by your installation.
 - [Troubleshooting and recovery](#troubleshooting)
 - [Repository layout and development checks](#development)
 - [Repository history and documentation migration](#repository-history)
-- [Dated validation evidence and outstanding integration work](#validation)
+- [Dated validation evidence and outstanding integration work](VALIDATION.md)
 
 <a id="architecture"></a>
 ## Architecture and application compatibility
 
-Jenkins is the controller: it schedules work, stores job settings and credentials,
-and archives output. A node executes stages selected by its labels. In this starter,
-Web/Android stages use the `built-in` node to drive Linux Docker containers; a native
-Mac node labelled `flutter-macos` builds iOS. These labels are example saved job
-settings, not defaults hardcoded into the Jenkinsfile. An iOS-only job can use an
-existing reachable controller without a Linux build executor. `PLATFORM=all` needs
-both execution environments.
+The Jenkins controller holds jobs and credentials and schedules agents with zero built-in executors.
+A dedicated `flutter-counter` agent reserves build numbers and records publication outcomes in its local SQLite database.
+Android and web run on a Linux worker with its own Docker daemon. iOS runs on a native Mac worker.
+Keep the counter and app workers on separate hosts or VMs. See [agent setup and migration](ISOLATION.md).
 
-| Controller topology | Workspace sharing | Host path |
-| --- | --- | --- |
-| Docker container named `jenkins` | `--volumes-from jenkins` | Linux or Windows/WSL Docker host |
-| Jenkins running on the host | `-v "$WORKSPACE:$WORKSPACE"` | Native Mac controller driving Docker Desktop |
-
-The pipeline tests for a container named `jenkins` on its selected Docker daemon.
-If found, it inherits that container's volumes; otherwise it binds the workspace.
-Avoid an unrelated container with that name in the native topology. Docker resolves
-bind sources on its daemon's host. A label change alone does not provision a remote
-worker or fix workspace sharing. The Docker context, paths and permissions must all
-match. Host credential files outside the workspace receive individual read-only
-mounts only when selected for Android release signing or Firebase/Google upload.
+The Linux worker mounts central tooling read-only at its checkout path. Build steps can write
+the disposable app checkout. Only the selected credential file is mounted for an operation
+that needs it. The Docker daemon must be able to access these paths on the worker host.
 
 The initial checkout uses `workspace/ci-platform` for central tooling and
-`workspace/app` for the Flutter source. These are disposable directories. App polling
+`workspace/app` for the app Git repository. `FLUTTER_PROJECT_DIR` selects its
+Flutter subdirectory; empty, omitted or `.` selects the repository root.
+These are disposable directories. App polling
 is enabled on its first checkout; later platforms use the recorded `APP_COMMIT` and
 `CI_COMMIT` so one run uses the same application and tooling revisions on Linux/Mac.
+On each worker checkout, the quality stage runs `flutter pub get` before analysis and tests.
+Builds in that checkout reuse the prepared packages with `--no-pub`. A standalone
+`build.py build` prepares dependencies by default.
 The Jenkinsfile exports saved job values explicitly, including for unattended builds,
 and does not declare/overwrite job parameters.
 
-Only the disposable native checkout is adapted. Android launcher labels, iOS display
-names and Web document/PWA metadata use `APP_NAME`. The runners pass `ENVIRONMENT`,
-`APP_NAME` and `API_BASE_URL` as Dart defines; existing Dart code must consume these
-for in-screen title/API changes. Report hardcoded app incompatibility instead of
-editing the application. Dependencies, plugins, namespace/source packages, schemes
-and app business logic are preserved.
+The job can supply inline public Dart defines, a file under the selected Flutter
+project, or both. The runners pass each inline entry as a separate Flutter
+argument and pass the file path with `--dart-define-from-file`. The app owns the names of these keys and
+its native labels and web metadata. Native install IDs and signing are applied
+in the disposable checkout. An app must read a define for it to affect in-app
+behavior.
 
 Standard Flutter Android app modules and iOS Runner layouts are supported. Existing
 Android flavors/shared iOS schemes may be selected; they are not created by CI.
-Multiple Android flavor dimensions, custom targets/extensions, localized display
-names, generated/xcconfig-only plists and unusual layouts require a reviewed adapter
+Multiple Android flavor dimensions, custom targets/extensions, generated or
+xcconfig-only plists and unusual layouts require a reviewed adapter
 here in the central repository. Never install Jenkinsfiles, environment/signing files,
 Gemfiles, Fastlane files or Dart configuration helpers into an app, or commit/push
 app changes as setup.
 
-Android project signing preserves existing app signing, potentially a debug key.
+Android project signing preserves existing app signing, but final release verification rejects Android Debug certificates.
 Jenkins signing binds a keystore plus three secret texts for release only. Bound
 iOS signing uses a P12/password and explicit profile matching team, bundle ID and
 profile Name; temporary keychains, search-list/profile changes are serialized and
@@ -67,8 +60,9 @@ cleaned up. Existing-keychain mode requires already usable host signing assets.
 See [signing settings](CONFIGURATION.md) for the exact conditions.
 
 The pipeline archives verified artifacts under
-`app/build/ci/<environment>/<mode>/<platform>`. `SUCCESS` must contain exactly
-`<environment> <mode> <platform>\n`. [Configuration](CONFIGURATION.md) lists the artifact
+`app/<FLUTTER_PROJECT_DIR>/build/ci/<mode>/<platform>`
+(without the subdirectory segment for root projects). `SUCCESS` must contain exactly
+`<mode> <platform>\n`. [Configuration](CONFIGURATION.md) lists the artifact
 matrix and upload behavior. Uploads run after archive success; an upload failure fails
 the job but retains its archived output. Fastlane Supply/Pilot and the Firebase App Distribution plugin are
 central dependencies; no app Fastfile is executed.
@@ -123,7 +117,7 @@ changing the required tool locations.
 Quiet Jenkins and other build automation, wait for running jobs, and stop the
 controller before archiving. Backups contain credentials: use restricted storage and
 verify the archive succeeded before treating the backup as complete. Dependency
-caches can be regenerated; Jenkins home is irreplaceable state.
+caches can be regenerated. During the same idle window, back up the separate counter database with its reservations and pending publication records before resuming scheduling. Follow the [SQLite backup and migration procedure](ISOLATION.md#counter-migration).
 
 Default Compose installation, from the repository root (use the actual volume for a
 custom/bootstrap installation):
@@ -305,7 +299,7 @@ and `~/Downloads`. Interactive shells have access; `launchd` services do not.
 launchctl bootout "gui/$(id -u)/local.flutter-ci.flutter-mac-01"
 mkdir -p ~/ci &&
 test ! -e ~/ci/flutter-cicd-central &&
-cp -R ~/Desktop/projects/flutter_cicd_central ~/ci/flutter-cicd-central &&
+cp -R "${CENTRAL_SOURCE_DIR:?Set the current central tooling checkout path}" ~/ci/flutter-cicd-central &&
 bash ~/ci/flutter-cicd-central/host/macos/install-agent.sh \
   "http://127.0.0.1:8080" "flutter-mac-01" \
   "$HOME/.config/flutter-ci/agent.secret" "$HOME/jenkins-agent"
@@ -417,33 +411,23 @@ Docker Desktop with the containerd image store enabled.
 
 #### Build container sees an empty workspace
 
-**Cause:** Wrong mount strategy for your controller topology. `docker run -v /p:/p`
-resolves the source on the **Docker host**; a containerised Jenkins keeps its workspace
-in a named volume that doesn't exist at that host path, so Docker creates an empty
-directory.
+**Cause:** The agent workspace path is absent on its Docker daemon host.
 
-**Fix:** The pipeline auto-detects this via `ci_docker_run()` in the `Jenkinsfile`:
-
-- container named `jenkins` exists → `--volumes-from jenkins`
-- otherwise → `-v "$WORKSPACE:$WORKSPACE"`
-
-If you changed this, restore it. Note the containerised controller **must** be named
-exactly `jenkins`.
+**Fix:** Use the separate worker host and local Docker daemon from
+[Isolation](ISOLATION.md). Verify the app and tooling checkout mounts on that worker.
+Never restore inherited controller mounts to work around a path error.
 
 #### `docker: command not found` in a build step
 
-**Cause:** `docker` isn't on the Jenkins process `PATH`.
-
-**Fix (macOS):** Locate the installed Docker CLI with `command -v docker` (often `/usr/local/bin/docker`, depending on Desktop settings). Reinstall the Jenkins
-LaunchAgent from a shell whose `PATH` includes it.
-**Fix (containerised):** The `jenkins` image bundles the Docker CLI; verify the socket
-mount with `docker exec jenkins docker version`.
+Docker belongs on the Android/Web worker, not the controller. Verify the agent
+service PATH and install the CLI on its host. A controller build-routing error
+should be fixed by changing the worker configuration, not adding a socket.
 
 #### `Cannot connect to the Docker daemon`
 
-- Docker Desktop running?
-- `/var/run/docker.sock` mounted into the Jenkins container?
-- On WSL2, is Docker Desktop's Ubuntu integration enabled?
+Check Docker is running on the worker, the agent account has access to its daemon,
+and its context uses the expected local filesystem. On WSL2 verify Desktop
+integration. Never expose the controller daemon or add its socket to a worker.
 
 #### `docker compose down --volumes` deleted everything
 
@@ -458,7 +442,7 @@ mount with `docker exec jenkins docker version`.
 **Cause:** No online node carries the requested label.
 
 **Check:** Compare **Manage Jenkins → Nodes** labels against the job's
-`LINUX_AGENT_LABEL` / `MACOS_AGENT_LABEL`. They must match **exactly** — the node's
+`COUNTER_AGENT_LABEL` and its selected `LINUX_AGENT_LABEL` or `MACOS_AGENT_LABEL`. They must match **exactly** — the node's
 *name* is irrelevant.
 
 Also: `MACOS_AGENT_LABEL` cannot be `built-in` or `master` when `PLATFORM` is `ios` or
@@ -468,7 +452,7 @@ Also: `MACOS_AGENT_LABEL` cannot be `built-in` or `master` when `PLATFORM` is `i
 
 **Cause:** OOM is one possible reason for a killed Gradle process; verify Docker/host memory evidence and rule out another forced stop.
 
-**Fix:** Keep the built-in node at **1 executor** and serialize heavy builds. If memory is exhausted, raise Docker memory in Settings > Resources within the host budget (the previous guide suggested 10-12 GB), leaving room for macOS/Xcode, or close other heavy applications.
+**Fix:** Keep each build worker at **1 executor** and serialize heavy builds; keep controller executors at zero. If memory is exhausted, raise Docker memory in Settings > Resources within the host budget (the previous guide suggested 10-12 GB), leaving room for macOS/Xcode, or close other heavy applications.
 
 #### `NDK not configured` / missing NDK
 
@@ -489,9 +473,9 @@ The amd64 Linux image runs under emulation on Apple Silicon (Rosetta when config
 **Fix:** Scroll **up** in the console output — the real error is above this line. This
 message is a symptom, not the cause.
 
-#### `Built iOS bundle ID/display name does not match the selected environment`
+#### Built iOS bundle ID differs from the job setting
 
-**Cause:** `IOS_BUNDLE_ID` or `APP_NAME` doesn't match what the Xcode project produced.
+**Cause:** The Xcode project produced a bundle identifier different from `IOS_BUNDLE_ID`.
 
 **Fix:** Inspect the adapted disposable checkout and built artifact: `PRODUCT_BUNDLE_IDENTIFIER` should equal the selected `IOS_BUNDLE_ID`. The central adapter applies this override; the original app may use another ID. Confirm that
 `IOS_SCHEME` names a **shared** scheme (`ios/Runner.xcodeproj/xcshareddata/xcschemes/`).
@@ -555,7 +539,7 @@ Review the actual public settings, then set `"schema_version": 1` and `"confirme
 
 #### `project_id` / `job_name` rejected
 
-`project_id` must match `[A-Za-z][A-Za-z0-9_.-]{0,79}`: start with a letter and use no spaces. `job_name` also permits internal spaces, for example `Android Staging Release`, and must match `[A-Za-z][A-Za-z0-9 ._-]{0,79}` without leading/trailing spaces. Both are limited to 80 characters; job folder paths are unsupported.
+`project_id` must match `[A-Za-z][A-Za-z0-9_.-]{0,79}`: start with a letter and use no spaces. `job_name` also permits internal spaces and must match `[A-Za-z][A-Za-z0-9 ._-]{0,79}` without leading/trailing spaces. Both are limited to 80 characters; job folder paths are unsupported.
 
 #### `Provide JENKINS_USER and JENKINS_API_TOKEN through the protected process environment.`
 
@@ -572,11 +556,9 @@ git config --global user.name  "Your Name"
 git config --global user.email "you@example.com"
 ```
 
-#### Git: `could not read Username for 'https://github.com'`
+#### Git checkout fails because it cannot prompt for a username
 
-Non-interactive shell can't prompt. Push from your own terminal, or configure `gh auth
-login` / an SSH remote. GitHub HTTPS needs a **Personal Access Token**, not your account
-password.
+For the app checkout, select a Jenkins credential for the app's Git remote through `APP_CREDENTIALS_ID`. For the central tooling checkout, select the Git credential in **Pipeline script from SCM**. Use a credential type supported by the remote URL and provider.
 
 ### Harmless warnings
 
@@ -635,7 +617,7 @@ launchctl kickstart -k "gui/$(id -u)/local.flutter-ci.flutter-mac-01"
 Jenkins removes environment variables assigned empty values. Older central revision
 `refs/tags/v1.0.0` used an unguarded optional `CI_PLATFORM` during validation. The
 current wrapper uses `${CI_PLATFORM:-}`. Select a central tooling revision containing
-that fix and rebuild; see the dated evidence below. A successful app checkout alone
+that fix and rebuild; see the [validation record](VALIDATION.md). A successful app checkout alone
 does not establish that the build image ran.
 
 #### Host signing or upload credential file is missing in Docker
@@ -645,8 +627,7 @@ mounts only the selected Android release keystore or Firebase/Google JSON file,
 read-only at its original absolute path. Check that the selected Jenkins credential
 ID resolves to the correct type and the bound file is readable on the Docker host.
 Do not copy credentials into the checkout or mount the whole temporary directory.
-Containerized Jenkins uses its inherited volumes; validate/quality/debug/project
-signing and dependency installation do not add credential mounts.
+The launcher uses explicit worker mounts. Builds using project signing and dependency installation need no credential-file mount.
 
 <a id="development"></a>
 ## Repository layout and development checks
@@ -654,9 +635,11 @@ signing and dependency installation do not add credential mounts.
 | Location | Responsibility |
 | --- | --- |
 | `Jenkinsfile` | Stable Pipeline SCM entrypoint: checkouts, routing, credential binding and archives |
+| `scripts/linux-worker.sh` | Docker invocation and mount selection for Linux build, upload and dependency steps |
 | `scripts/build.py`, `scripts/build-ios.py` | Validation/quality and platform runners; iOS dispatch/signing/cleanup |
 | `scripts/android/override.gradle` | Temporary Android ID/suffix override and Jenkins release signing |
 | `scripts/ios/prepare.rb`, `scripts/ios/Gemfile`, `scripts/ios/Gemfile.lock` | Disposable Runner project/plist adaptation and locked xcodeproj/REXML dependencies |
+| `scripts/publication_state.py`, `scripts/publication_guard.py` | Persistent native upload ordering, uncertain-attempt recovery and counter-agent transitions |
 | `scripts/upload.py`, `scripts/upload_settings.py` | Artifact uploads and shared runtime/setup validation/defaults |
 | `scripts/upload/` | Separate locked Fastlane bundle and direct Firebase/Supply/Pilot runner |
 | `automation/scripts/setup.py` | Public answers validation, job XML, owned-job create/update/backups, build/queue/status APIs |
@@ -667,9 +650,9 @@ signing and dependency installation do not add credential mounts.
 | `host/macos/` | Native preflight and stable Mac agent launcher/installer paths |
 | `tests/` | All portable build/native/upload/pipeline/credential and setup/node tests |
 | `documents/` | Three host setup guides, plus shared configuration and operations |
-| `requirements/` | Unmodified original PDF and derived requirements handover |
+| `requirements/` | Requirements PDF and handover with historical app identifiers removed |
 | `FILES.csv` | Repository deliverable hashes, excluding itself and generated/private state |
-| `manifests/host.csv`, `manifests/requirements.csv` | Host-relative inventory and root-relative immutable requirements hashes |
+| `manifests/host.csv`, `manifests/requirements.csv` | Host file hashes and the distributed and original hashes of requirements files |
 
 Start changes by reading [AGENTS.md](../AGENTS.md), this guide and the
 [configuration contract](CONFIGURATION.md). Inspect current Git status and code;
@@ -701,15 +684,17 @@ checks language syntax; neither it nor stub tests proves Jenkins Declarative,
 Android/iOS compilation/signing or upload integration.
 
 For configuration/behavior changes, check Jenkinsfile, setup validator/renderer,
-shared upload settings, native runners and public example together. Keep the 42
+shared upload settings, native runners and public example together. Keep the 47
 parameter reference aligned with `automation/scripts/setup.py` and runtime validation.
 For documentation/path changes, check local links and anchors, parameter coverage,
 script/bundle references and manifests. Run real builds only when relevant to the
-change, and record actual evidence/date below. Use the [helper workflow](CONFIGURATION.md#automation)
+change, and record the date and results in the [validation record](VALIDATION.md). Use the [helper workflow](CONFIGURATION.md#automation)
 to validate/render answers outside repositories before authorized live changes.
 
-After changing deliverables, refresh host hashes and then `FILES.csv`; preserve the
-requirements manifest's original hashes. Include new/moved deliverables, exclude
+After changing deliverables, refresh the affected manifests and then `FILES.csv`.
+In the requirements manifest, `SHA256` verifies the distributed file and
+`OriginalSHA256` records the original file's hash. Preserve the original hashes.
+Include new/moved deliverables, exclude
 removed files, `.git`, local answers/XML, credentials, backups and build/cache output.
 `manifests/host.csv` paths resolve under `host/`; both other manifests use repository
 root paths. Verify recorded bytes from the root:
@@ -734,32 +719,23 @@ PY
 <a id="repository-history"></a>
 ## Repository history and documentation migration
 
-The central repository was imported at `D:/Projects/GIT/flutter-cicd-central` on
-branch `main`, initial import commit `daa5e26`. On 2026-09-08 the user reported
-creating/pushing it. Development began under `D:/Projects/GIT/ci_cd_test`; those older
-distribution copies are historical and must not be edited unless the user requests
-a new distribution. The former distribution skill coordinated intake, host setup and
-verification; the standalone repository now contains the working helpers and guides.
+The tooling became a standalone repository in September 2026. Maintain the helpers and guides here. Earlier distribution copies are historical.
 
 An earlier branch-rule/Multibranch approach was rejected and undone. The accepted
 model is a regular Pipeline per app/branch/configuration, copyable with independently
 saved settings. Central SCM and app SCM stay distinct. Job parameters own public app
 configuration; no central environment file is installed/read from an app.
 
-The original [requirements PDF](../requirements/Flutter%20CI-CD.pdf) and
-[derived handover](../requirements/FLUTTER_CICD_AGENT_HANDOVER.md) remain byte-for-byte
-unchanged and retain their hashes. They describe broader production plans and an older
-app-side architecture. Later accepted zero-app-files/job-owned settings govern this
+The [requirements PDF](../requirements/Flutter%20CI-CD.pdf) and
+[derived handover](../requirements/FLUTTER_CICD_AGENT_HANDOVER.md) describe broader
+production plans and an older app-side architecture. The distributed handover omits
+historical app identifiers. The [requirements manifest](../manifests/requirements.csv)
+records the original and distributed hashes. Later accepted zero-app-files/job-owned settings govern this
 implementation. On 2026-09-08 the user explicitly added per-job automatic uploads,
 superseding the earlier exclusion of Firebase distribution settings. Web deployment,
 feature flags and other broader historical requirements remain future scope.
 
-The older `CI_CD` job lived on a separate existing Jenkins controller; its current
-status/settings have not been established by these records. Publishing this repository
-does not migrate/configure that job. Temporary historical containers
-`flutter-central-runner-validation` and an anonymous optional native Gradle fixture
-may need inspection after the recorded Docker failure; verify identity/ownership
-before cleanup, without restarting shared services or removing unrelated resources.
+Existing controllers and jobs keep their own settings when a new tooling revision is published. Use the migration procedures for the installation you operate.
 
 The 2026-09-09 consolidation replaces the previous scattered guides as follows. Old
 filenames here are migration references, not maintained document links:
@@ -773,7 +749,7 @@ filenames here are migration references, not maintained document links:
 | `JENKINS_SETUP.md`, `AUTOMATION.md` | [CONFIGURATION](CONFIGURATION.md), with bootstrap/node setup in the respective host guides |
 | `PARAMETERS.md`, `documents/04-parameters.md`, `UPLOADS.md` | [CONFIGURATION](CONFIGURATION.md), including all parameters, credential types, upload prerequisites and examples |
 | `documents/05-troubleshooting.md` | Troubleshooting and recovery here |
-| `AGENT_HANDOVER.md`, `VALIDATION.md` | Architecture, development, history and dated validation here |
+| `AGENT_HANDOVER.md`, `VALIDATION.md` | Architecture, development and history here, with the [dated validation record](VALIDATION.md) |
 
 The combined `documents/SETUP.md` was subsequently split at the user's request into `SETUP_WINDOWS_WSL.md`, `SETUP_LINUX.md` and `SETUP_MACOS.md`. Each host guide contains its applicable complete setup steps, while configuration and operations stay shared.
 
@@ -797,350 +773,6 @@ new support-file locations. Documentation/file organization does not itself publ
 revision or update live jobs.
 
 <a id="validation"></a>
-## Dated validation evidence
+## Validation
 
-Historical results below describe their dated revisions, not current host health.
-Original commands are updated where files moved; counts still describe the original
-runs. No current setup/integration result should be inferred from these records.
-
-Local checks on 2026-09-07:
-- 11 build-runner contract tests passed.
-- 16 automation tests passed: settings, separate CI/app repositories, saved job values, ownership/backups, pinned refs and Mac secret handling.
-- 12 native tests passed on Linux. Windows passed 11 with one POSIX-only skip. Native tests use tool stubs; they are not real signed builds.
-- Ruby syntax and a real xcodeproj operation on a disposable project copy passed, changing the iOS name/ID without touching the original.
-- The central Jenkinsfile compiled with Groovy 3.0.25 without executing it. This checks language syntax, not Jenkins Declarative/runtime behavior.
-- A fresh Flutter 3.47 app without CI files passed formatting, analysis, widget tests and a real Web debug build with the parameterized name.
-- Package manifests, unchanged original requirements and automatic.zip are verified during assembly.
-
-### Outstanding integration checks
-
-Docker Desktop's engine returned HTTP 500 during concurrent Android/Gradle checks. The Android APK build and flavored-Gradle check have no confirmed result. This central version has not completed Android release compilation or real Mac/Xcode compilation/signing.
-
-The planned isolated Jenkins app-commit/polling and fresh-bootstrap integration tests could not run while Docker was unavailable. App checkout has polling enabled, but actual automatic-trigger execution remains to be verified. Historical per-project tests do not validate this new pipeline.
-
-Temporary containers may need cleanup after Docker recovers: flutter-central-runner-validation and the anonymous optional native Gradle fixture. No shared Docker/Jenkins restart was attempted. No live jobs or credentials were changed.
-
-### Target acceptance
-
-Publish only the central repository and configure a fresh central job. Verify real selected-platform artifacts, exact native names/IDs and intended release signing. Run Jenkins once and verify archived artifacts and saved parameters. Then verify an authorized app update triggers the selected branch/job with those settings. Do not push a test change into an app without authorization.
-
-For fresh hosts verify secured bootstrap and restart persistence; for iOS verify the native worker, compilation and signing cleanup. Confirm the app Git tree receives no CI/configuration commits.
-
-The supplied Flutter test project's app files and root Jenkinsfile were unchanged during centralization. At the end of the 2026-09-07 validation session, central tooling was local and had not been connected to a live job.
-
-### Repository move reported 2026-09-08
-
-The user reports creating and pushing the standalone repository at D:/Projects/GIT/flutter-cicd-central. This supersedes the earlier local-only publication status. No new live Jenkins connection, host recovery or platform/trigger validation is implied by that move. See [repository history](#repository-history) for continuation context.
-
-### Optional Linux platform variable fix: 2026-09-08
-
-A user-supplied Jenkins console log shows central tag refs/tags/v1.0.0
-(commit daa5e261ae27ca88bea5cb4dc6540a85c6ed3b7d) and the app branch checking
-out successfully, followed by `CI_PLATFORM: parameter not set` in Validate
-App Configuration, before Docker or Flutter execution. The log reports an SCM
-trigger, but does not establish which repository change triggered it.
-
-Jenkins withEnv removes variables assigned an empty value. The Linux wrapper
-now uses `${CI_PLATFORM:-}` for the optional platform check under `set -eu`.
-No public parameters, platform routing or native runners changed.
-
-Local Windows verification with Git for Windows Bash:
-- The new shell regression test reproduced failures for validate and quality
-  with CI_PLATFORM absent before the fix.
-- After the fix, 2 shell tests passed, covering absent/empty platform values,
-  explicit web/Android arguments, workspace paths containing spaces and failure
-  when required CI_ACTION is missing. The actual Jenkinsfile shell body runs;
-  Docker is stubbed. Run with
-  `python3 -B -m unittest discover -s tests -p 'test_pipeline.py'`.
-- 11 build-runner and 16 setup automation tests passed.
-
-These checks do not execute Jenkins or real platform builds. The correction
-must be published and the job's central SCM ref updated from v1.0.0 to a fixed
-revision before rerunning Jenkins. No live job, release tag or app was changed.
-
-### Configurable artifact uploads: 2026-09-08
-
-Implemented the user's per-job destination choices: Android none/firebase/google,
-iOS none/firebase/appstore, Web none. Missing new settings preserve build-only
-jobs. The setup renderer and runtime share upload validation. Upload stages run
-after platform archival and bind only the selected publishing credential. The
-appstore destination uploads to App Store Connect/TestFlight without App Review
-submission. Google Play track/status are configurable, defaulting to internal/draft.
-
-The native iOS runner previously wrote a generic SUCCESS marker that did not
-match Jenkins archive checks. It now writes the same environment/mode/platform
-marker as the other runners; the six native environment/mode cases assert it.
-
-Verification on Windows and disposable Linux containers:
-- Full central Python suite: 39 tests, 38 passed and one POSIX-only native signing
-  test skipped on Windows. Includes 11 upload tests and 5 pipeline shell tests.
-- Setup automation: 21 tests passed, including existing-answer migration,
-  rendered upload settings and conditional upload requirements.
-- Shell tests execute the actual Jenkinsfile wrapper with Docker stubbed, testing
-  unset/empty optional values, workspace spaces, credential-name forwarding and
-  nonzero Docker exit propagation.
-- An isolated container parsed the complete Jenkinsfile using Groovy and passed
-  six upload-helper stub cases: disabled uploads, provider credential selection,
-  installation before credential binding and binding scope cleanup. This is not
-  execution of a live Jenkins Pipeline or its Declarative engine.
-- A disposable Linux container installed the separate locked upload bundle:
-  Fastlane 2.239.0, Bundler 4.0.20, 101 gems. Ruby syntax and actual Fastlane
-  Supply/Pilot configuration checks passed, including absent release notes.
-  Service upload methods were stubbed, with no publishing operation.
-- All 41 setup parameters are covered in the configuration reference; edited documentation
-  relative links and repository manifests were checked. Original requirement
-  files and their hashes remain unchanged.
-
-Commands: `python3 -B -m unittest discover -s tests -p 'test_*.py'` and
-`python3 -B -m unittest discover -s tests -p 'test_*.py'` (automation tests were moved into `tests/` on 2026-09-09).
-
-No real Firebase App Distribution, Google Play or App Store Connect upload has
-been performed. No Jenkins jobs, credentials, app repositories or release tags
-were changed. Publishing this central revision, configuring the destination and
-credentials, and verifying actual signed artifact acceptance remain required
-for live deployment. Linux dependency checks do not prove native Mac/Xcode,
-Apple Silicon bundle installation or Apple Transporter upload success.
-
-### Host credential mounts and targeted cache recovery: 2026-09-08
-
-Scope: fix host-run Jenkins credential visibility and the troubleshooting cache
-cleanup procedure. No public parameter, upload destination, native iOS execution,
-LaunchAgent or scheme behavior was changed.
-
-The host branch of the Linux build/upload wrappers now bind-mounts only the
-selected credential file, read-only at its existing absolute path. Android
-Jenkins release signing selects the keystore; Firebase/Google Play upload selects
-that provider's JSON. Validation, quality, debug/project signing and dependency
-preparation add no credential mounts. The containerized branch retains its
-existing --volumes-from jenkins behavior. Missing or non-file host bindings fail
-before Docker starts. CSV escaping preserves spaces, commas and quotes in paths;
-shell tracing is disabled before reading bindings. No credential copies are made.
-
-The cache recovery guide now pauses new work, waits for active consumers, lists
-references, and permits only individual removal of identified stopped stale
-containers without --force. Cache removal/recreation/population/verification is
-chained with && so a failure prevents later steps. No actual shared-cache cleanup
-was performed.
-
-Verification:
-- Windows: 45 central tests, 43 passed and 2 skipped (POSIX signing and a filename
-  containing double quotes); all 21 setup automation tests passed.
-- Linux container: all 6 new credential-mount tests passed, including the quoted
-  filename case. Tests execute the actual Jenkinsfile shell wrappers with Docker
-  stubbed and cover both topologies, provider selection, no-credential steps,
-  missing/relative/directory bindings and nonzero Docker exit propagation.
-- Three isolated Docker runs used generated mount arguments and dummy keystore,
-  Firebase and Google Play files. Each selected file was readable, writes failed,
-  sibling credentials were inaccessible, and the original fixture stayed intact.
-  Windows source spelling was adapted for Docker Desktop; target/readonly options
-  came from the shell wrapper. No real credential or publishing API was used.
-- The complete Jenkinsfile parsed with the Jenkins image's Groovy libraries.
-  This is not execution of a live Jenkins Pipeline/Declarative engine.
-- The three cache-recovery Bash blocks parsed; stubbed success/failure checks
-  confirmed that the four-step reset sequence stops at each failing command.
-- git diff --check and deliverable/requirements manifest verification passed.
-
-These checks establish shell argument handling and Docker mount behavior, not a
-signed Android build or service upload from a real Mac. Existing Jenkins services,
-jobs, credentials, app repositories and shared caches were not changed. Publish
-this central revision and verify an actual Mac signing/upload run to complete
-host integration validation.
-
-### Documentation and file organization: 2026-09-09
-
-Consolidated the 18 maintained documents into a root README and three guides. The
-separate agent instructions and immutable original requirements remain. Reviewed
-source guides against setup/configuration/operations coverage, retaining all unique
-workflows and historical evidence. Corrected conflicting Mac/Python/scheme guidance
-and unsafe/unparseable recovery examples. A migration table records old locations.
-
-Grouped native adapters/bundles under `scripts/android`, `scripts/ios` and
-`scripts/upload`; moved setup/node tests into `tests/` and host/requirements manifests
-into `manifests/`. Updated all runner/pipeline/bundle references. Public Python, Jenkins
-and deployed Mac launcher entrypoints remain stable. The unconfirmed public answers
-example now requires a reviewed fixed release placeholder instead of the historical
-`v1.0.0` revision with its known validation failure. No live job is updated by this.
-
-Verification:
-- Unified Windows suite: 66 tests, 64 passed, 2 platform skips (POSIX native signing
-  and a credential filename containing double quotes). Existing tests now assert
-  relocated native/upload bundle paths and preparation directories.
-- All 41 parameters occur exactly once in the configuration reference tables and
-  match setup validation; public example rendering and CLI help remain valid.
-- 113 relative document links/anchors, 71 Bash examples, 5 embedded Python examples,
-  all repository Python files and the four host shell scripts passed structural
-  checks. The new-host cache initializer refuses an existing volume.
-- Prior staged Jenkins credential-mount fixes were preserved apart from bundle path
-  substitutions; the targeted package-cache recovery steps were retained.
-- Whitespace checks, deliverable/host manifests and original requirement hashes
-  passed. Requirements files retain their original bytes and SHA-256 values.
-
-The Docker Linux engine named pipe was unavailable during this pass. No container
-checks, Groovy parsing, real Flutter builds, Mac/Xcode signing or provider uploads
-were run for this reorganization. Earlier dated results remain historical evidence.
-No Jenkins services/jobs/credentials, app repositories or shared caches were changed.
-
-### Separate host setup guides: 2026-09-09
-
-At the user's request, replaced the combined setup guide with Windows/WSL, Linux
-and macOS guides. Each contains its applicable prerequisites and complete host setup
-sequence; Windows/Linux each retain the guarded fresh-bootstrap alternative, and
-Mac includes its own Docker image settings and cache provisioning. Configuration and
-operations remain shared. All 47 original setup command blocks were preserved across
-the split. Navigation, migration references and the preflight documentation pointer
-were updated.
-
-Verification: 182 relative links/anchors, 96 Bash examples, 5 embedded Python
-blocks and all 41 parameter definitions passed checks. Repository/host manifests
-were refreshed and original requirement hashes were preserved. This was a
-documentation change; no platform builds or live Jenkins operations were performed.
-
-### Jenkins parameter CSV: 2026-09-09
-
-Added `documents/PARAMETERS.csv` with all 41 public Jenkins job parameters, categories,
-types, expected values, defaults, examples, descriptions and conditional requirements.
-Verified CSV round-trip parsing, unique parameter coverage, exact choices/defaults
-against the setup/upload validators, credential-ID example syntax and documentation
-links. Refreshed the deliverable manifest; original requirement hashes are unchanged.
-No runtime configuration, Jenkins job or credential was changed.
-
-### Spaced job names and Android staging release job: 2026-09-09
-
-The user requested the exact job name `Android Staging Release`. Setup and guarded
-bootstrap now accept internal spaces in flat job names while preserving the strict
-project ownership ID format. Leading/trailing whitespace, path separators, control
-characters and invalid lengths remain rejected. Job creation/update/build/status
-URLs retain percent encoding; existing ownership and backup checks remain in place.
-
-Verification: 69 Windows tests ran, 67 passed and two platform-specific tests were
-skipped. New tests cover spaced-name URLs, backups, ownership and invalid names.
-The complete Jenkinsfile parsed in a disposable Jenkins-image container. Bootstrap
-parsing initially lacked workflow plugin classes; it passed after including the
-image's installed plugin libraries. Parsing does not execute bootstrap or Jenkins
-Declarative stages. Parameter CSV coverage and deliverable hashes remain checked.
-
-Using local user-entered API authentication, created `Android Staging Release` on
-the existing localhost controller and read back all 41 saved parameters. The app
-repository/branch and public identity/API settings were inherited from `Flutter CI`;
-environment is staging, mode release, platform android, signing Jenkins and uploads
-none. The selected keystore ID is `android-release-keystore`. No build was queued
-and no platform compilation, signing or upload success is claimed. Credentials stay
-in Jenkins; API credentials were not written to setup files or logs.
-
-### Android release artifact configuration audit: 2026-09-09
-
-Inspected exact `Android Staging Release` build 1, its saved ParametersAction and
-archived AAB, rather than relying on the current job defaults. Build result was
-SUCCESS, duration 131977 ms. The app revision was
-`300a69ddb70f1e76a797a556f6963840989147a9`; central tooling was
-`309aada14c89b69dec05148c8632425439e575ac`. This validates that published tooling
-revision, not the later uncommitted file reorganization.
-
-Verified directly in the archived bundle: package `com.company.app`, application
-label `Test app`, versionName `1.0.0`, versionCode `1`, AOT Dart libraries for three
-ABIs, no debug kernel asset and no debuggable manifest attribute. Saved settings
-were staging/release/android with no Android flavor; the matching workspace SUCCESS
-marker was `staging release android`. Upload destination was none and its stage
-was skipped. The merged manifest and archive identity agree.
-
-The archived AAB is 44242149 bytes; SHA-256:
-`66b98577c9bdeddb399260f1dc1d4052860e393a09c314df32f57ac5b0092ac8`.
-Jarsigner reported a verified signature with self-signed-chain, no-timestamp and
-JarInputStream ordering warnings. A separate Java JarFile verification fully read
-all 80 payload entries: zero unsigned entries, one signer, no signature/digest error.
-Signer certificate SHA-256:
-`37c34b248f347063bf9de7db2fc7c62ba2d9ebffb3e07de72a692550c0817669`.
-The signer was not named Android Debug. Saved parameters and the executed central
-adapter selected Jenkins signing and overrode the app's original debug signing
-configuration. The signer certificate was not independently compared with the
-uploaded keystore certificate; no signing secrets were read/exported for this audit.
-
-Application compatibility limitation: the exact app revision contains only
-`lib/main.dart` under lib, which hardcodes `Flutter Demo` and
-`Flutter Demo Home Page`, reads no CI Dart defines and contains no API client. The
-executed runner passes ENVIRONMENT, APP_NAME and API_BASE_URL as Dart defines, but
-the app does not consume them. The AOT binary contains both hardcoded titles and
-does not contain the configured `https://example.com` URL. Thus the native launcher
-name is correct, while API/environment/in-screen-title behavior is not configured
-by these values in this app. No application source or job settings were changed.
-
-This audit establishes the archived release artifact's native configuration and
-signature integrity, not installation/device behavior, Play acceptance, a separate
-staging backend, or Mac/iOS integration. Verification copies were kept outside the
-repository; manifests were refreshed and original requirements remain unchanged.
-
-### Firebase App Distribution through Fastlane: 2026-09-09
-
-Replaced the Firebase CLI upload command with the central Fastlane Firebase App
-Distribution action. The upload bundle pins `fastlane-plugin-firebase_app_distribution`
-1.0.0 alongside the existing Fastlane 2.239.0, with locked API dependencies and
-checksums. Android Firebase and iOS Firebase now prepare that bundle before Jenkins
-binds the selected service-account file. Existing per-job app IDs, group aliases,
-release notes, upload destinations and archive-before-upload behavior remain.
-
-The runner passes the verified debug APK, release AAB or signed release IPA explicitly
-to the plugin. It runs outside the app checkout with an isolated environment and
-only the selected publishing credential. App repositories need no Fastfile, Pluginfile,
-Firebase SDK or configuration files. Firebase CLI is no longer needed for uploads;
-the existing Docker image may still include it.
-
-Verification on 2026-09-09:
-- Full Windows Python suite: 71 tests ran, 69 passed and two platform-specific
-  cases skipped. Coverage includes setup rendering, upload validation, credential
-  isolation, APK/AAB/IPA selection, optional values and sanitized provider failures.
-- The full Jenkinsfile parsed and its real upload helper passed 12 isolated Groovy
-  cases in a disposable Jenkins-image container. Firebase and store destinations
-  prepare dependencies before binding credentials, failed installation prevents
-  binding/upload, and disabled destinations skip both. Jenkins steps were stubbed.
-- The frozen upload bundle installed in a disposable `flutter-ci:1.0` Linux container.
-  Ruby syntax passed. Six tests loaded the real Firebase plugin and validated
-  APK/AAB/IPA options, with and without groups/release notes. Publishing was stubbed.
-- Parameter/example coverage, local documentation links, whitespace and all three
-  manifests passed checks. Original requirements and host files retain their hashes.
-
-No real Firebase upload or native Mac bundle installation was performed. These
-checks do not establish Firebase authentication, service acceptance, tester
-installation or Jenkins Declarative integration. No live Jenkins jobs, credentials,
-app repositories or shared dependency caches were changed.
-
-### Configurable Android APK/AAB output: 2026-09-09
-
-Added the per-job `ANDROID_ARTIFACT_TYPE` choice (`apk` or `aab`) at the user's
-request. Build, identity verification, archive and upload use the selected format.
-The existing build mode and signing configuration apply to that single artifact.
-Missing settings preserve APK for debug and AAB for release. Google Play validation
-requires release mode plus AAB. No automatic second artifact or diagnostic-output
-change is included.
-
-The pasted Jenkins log for central revision `87d282c` shows a successful Android
-release AAB build/archive and Fastlane installation, followed by a suppressed
-Firebase upload failure. The user confirmed that Google Play linkage is not set up
-and selected release APK distribution. An APK avoids the AAB linkage prerequisite;
-the original log alone does not establish whether another service error occurred.
-
-Verification:
-- Full Windows Python suite: 77 tests ran, 75 passed and two platform-specific cases
-  skipped. Covers selection, old-job defaults, setup rendering, invalid values,
-  correct upload file selection and Google Play restrictions.
-- Complete Jenkinsfile parsing and 17 isolated Groovy cases passed: 12 existing
-  upload-helper cases and five single-artifact archive cases. Jenkins steps stubbed.
-- A real `ANDROID_ARTIFACT_TYPE=apk`, release-mode build completed from disposable
-  app revision `300a69ddb70f1e76a797a556f6963840989147a9` using a generated test
-  keystore through the existing Jenkins signing adapter. The central runner verified
-  package/name; Android apksigner verified the APK signature. Its certificate SHA-256
-  matched the generated keystore:
-  `7594bd950f20752cf94660c9194ea3db987bd22c973d433d2fe9f617aaf6c0be`.
-  Output contained only app.apk (44.1 MB reported by Flutter) and SUCCESS.
-  Gradle assembleRelease took 71.6 seconds. Shared caches were mounted read-only
-  and copied inside the disposable container. No real publishing credential was used.
-
-No live Jenkins settings, Firebase upload or app repository changes were made by
-this validation. To use the parameter in an existing job, publish the central change
-and save `ANDROID_ARTIFACT_TYPE=apk` on that job while retaining release mode and its
-existing signing/upload settings.
-
-Parameter reference completion: after the user closed the locked CSV, added
-ANDROID_ARTIFACT_TYPE to documents/PARAMETERS.csv and verified all 42 parameters,
-choice values, example and Markdown coverage. Refreshed FILES.csv and verified
-repository, host and unchanged original-requirement hashes. No runtime changes
-or repeated platform builds were needed for this documentation completion.
+See the [validation record](VALIDATION.md) for dated test results, integration checks and outstanding verification.

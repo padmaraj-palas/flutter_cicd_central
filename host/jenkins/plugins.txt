@@ -25,7 +25,9 @@ javax-activation-api:1.2.0-8
 jaxb:2.3.9-143.v5979df3304e6
 joda-time-api:2.14.3-200.v65623733c99f
 json-api:20260814-226.v20f9685d642c
+lockable-resources:1579.vf54f8418ffb_2
 mailer:534.v1b_36f5864073
+matrix-auth:3.3
 mina-sshd-api-common:2.19.0-192.v2b_a_7b_2c1dc71
 mina-sshd-api-core:2.19.0-192.v2b_a_7b_2c1dc71
 pipeline-build-step:601.v6d4c6d1a_9dc7

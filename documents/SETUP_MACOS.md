@@ -1,8 +1,10 @@
 # macOS host setup (Apple Silicon and Intel)
 
-This guide sets up a native Jenkins controller and iOS agent on a Mac, with Linux Docker builds for Android and Web. It also covers adding an iOS-only Mac agent to an existing controller. Use [Configuration](CONFIGURATION.md) for jobs/signing/uploads and [Operations](OPERATIONS.md) for troubleshooting, backups and validation evidence.
+This guide covers a native Mac Jenkins controller and a native iOS agent on separate hosts, with a dedicated Docker worker for Android and Web. It also covers adding an iOS-only Mac agent to an existing controller. Use [Configuration](CONFIGURATION.md) for jobs/signing/uploads, [Operations](OPERATIONS.md) for troubleshooting/backups, and [Validation](VALIDATION.md) for build evidence.
 
 Other hosts: [Windows/WSL](SETUP_WINDOWS_WSL.md), [Linux](SETUP_LINUX.md).
+
+For the local controller and iOS agent installation on 27 November 2026, see the [setup journal](MACOS_SETUP_JOURNAL.md) and [observed HTTP requests for infrastructure](MACOS_SETUP_HTTP.md).
 
 - [Requirements and preparation](#prepare)
 - [Get the central repository](#checkout)
@@ -17,19 +19,19 @@ Other hosts: [Windows/WSL](SETUP_WINDOWS_WSL.md), [Linux](SETUP_LINUX.md).
 <a id="prepare"></a>
 ## Requirements and preparation
 
-All CI files stay in this central repository. Jenkins checks out tooling and the app separately, adapts only its disposable app checkout and never commits or pushes app changes. Publish this repository to a Git host Jenkins can reach. Have the app repository URL/branch, display name, Android application ID and iOS bundle ID ready. Credentials belong in Jenkins or protected host bindings; configuration contains credential IDs only.
+All CI files stay in this central repository. Jenkins checks out tooling and the app separately, adapts only its disposable app checkout and never commits or pushes app changes. Publish this repository to a Git host Jenkins can reach. Each job supplies its own Flutter source through `APP_REPOSITORY_URL` and `APP_BRANCH`. Add the job’s public Dart defines and the native IDs required for its selected platforms. Credentials belong in Jenkins or protected host bindings; configuration contains credential IDs only.
 
-Android/Web use Linux containers on every path. iOS needs a Mac and full Xcode. The pipeline detects a container named `jenkins` on the selected Docker daemon: when present it uses `--volumes-from jenkins`; otherwise it bind-mounts the host workspace at the same absolute path. A host-run controller must not share its daemon with an unrelated `jenkins` container, which would select the wrong topology. Changing a label alone does not provision a remote Docker worker or repair its workspace mounts.
+Every job uses the [trusted counter agent](ISOLATION.md#counter-agent) for persistent build numbers. The controller has zero executors. Android/Web use a separate Docker worker, and iOS runs on a separate Mac.
 
 Jenkins runs directly on this Mac. Android/Web use the amd64 Linux image, emulated on Apple Silicon; iOS builds natively with Xcode. This is not a native ARM Android image. [Operations](OPERATIONS.md) preserves reported timings and the limits of recorded integration evidence.
 
 The Mac recipe starts with 16 GB total and 100 GB free; budget RAM between macOS, Xcode and Docker. These are sizing recommendations, not guaranteed minima. Caches, image layers and archived artifacts grow over time. Serialize heavy builds.
 
-Provide outbound access to Docker Hub, Ubuntu/Debian/Docker package repositories, GitHub, Google Flutter/Android downloads, Pub, Maven/Gradle, RubyGems, npm/NodeSource, Jenkins update/download sites, your Git server and selected upload service APIs. Configure corporate proxies/custom CA certificates in the host and relevant images when required.
+Provide outbound access to Docker Hub, Ubuntu/Debian/Docker package repositories, GitHub, Google Flutter/Android downloads, Pub, Maven/Gradle, RubyGems, Jenkins update/download sites, your Git server and selected upload service APIs. Configure corporate proxies/custom CA certificates in the host and relevant images when required.
 
-Jenkins and trusted build code can control Docker on this host. Use only trusted repositories/pipeline code, keep authentication enabled and retain the localhost HTTP binding. No inbound-agent TCP port is published. A remote Mac needs an authenticated route, such as an SSH tunnel or a deliberately configured TLS reverse proxy supporting WebSockets. Localhost-only Jenkins does not receive public webhooks; use Poll SCM until ingress is configured.
+The controller does not run app builds or expose its Docker socket. Use separate worker hosts and keep authentication enabled with the localhost HTTP binding. Remote agents need an authenticated route such as an SSH tunnel or TLS reverse proxy supporting WebSockets; use Poll SCM until ingress is configured.
 
-**Choose your role before starting.** For a new Mac controller, follow all sections including the native controller and Docker. For an iOS-only agent joining an existing controller, preserve its home/jobs/credentials and complete only the repository checkout, native prerequisites and Mac-agent sections. Use the [existing-controller helper](CONFIGURATION.md#automation) for job management. The Linux/WSL Docker fresh-bootstrap procedure does not apply to this native controller.
+**Choose your role before starting.** For a new Mac controller, use the native controller section; run native tooling and agent steps on a separate worker Mac, and Docker/image/cache steps on a separate worker host. For an iOS-only agent joining an existing controller, preserve its home/jobs/credentials and complete only the repository checkout, native prerequisites and Mac-agent sections. Use the [existing-controller helper](CONFIGURATION.md#automation) for job management. The Linux/WSL Docker fresh-bootstrap procedure does not apply to this native controller.
 
 <a id="checkout"></a>
 ## Get the central repository
@@ -133,7 +135,7 @@ If frozen installation fails, investigate the Ruby/platform selection in [Operat
 <a id="mac-controller"></a>
 ## macOS: start a native Jenkins controller
 
-Jenkins runs directly in Java, with a separate native agent for iOS. All three platforms can run on one Mac after adding Docker. Preserve any existing controller/home instead of starting a second instance on its port.
+Jenkins runs directly in Java, with a separate native agent for iOS. Provision the iOS agent, Docker worker and counter agent on their separate hosts. Preserve any existing controller/home instead of starting a second instance on its port.
 
 For a new controller, download the version matching the packaged base:
 
@@ -146,9 +148,9 @@ mkdir -p "$JENKINS_HOME"
 java -jar ~/ci/jenkins/jenkins.war --httpPort=8080 --httpListenAddress=127.0.0.1
 ```
 
-Keep localhost binding unless authenticated TLS ingress is deliberately configured. Open `http://127.0.0.1:8080`; use the console unlock password or `$JENKINS_HOME/secrets/initialAdminPassword`, choose suggested plugins, create an administrator and set the reachable Jenkins URL. Verify required plugins rather than assuming the suggested set includes everything: `git`, `workflow-aggregator`, `workflow-cps`, `workflow-job`, `pipeline-model-definition`, `credentials`, `credentials-binding`, `plain-credentials`, `timestamper`, `scm-api`, `workflow-scm-step`, `durable-task`. The complete reviewed Docker plugin set is in [host/jenkins/plugins.txt](../host/jenkins/plugins.txt).
+Keep localhost binding unless authenticated TLS ingress is deliberately configured. Open `http://127.0.0.1:8080`; use the console unlock password or `$JENKINS_HOME/secrets/initialAdminPassword`, choose suggested plugins, create an administrator and set the reachable Jenkins URL. Verify required plugins rather than assuming the suggested set includes everything: `git`, `workflow-aggregator`, `workflow-cps`, `workflow-job`, `pipeline-model-definition`, `credentials`, `credentials-binding`, `plain-credentials`, `timestamper`, `scm-api`, `workflow-scm-step`, `durable-task`, `matrix-auth`, and `lockable-resources`. The complete reviewed Docker plugin set is in [host/jenkins/plugins.txt](../host/jenkins/plugins.txt).
 
-After setup, stop foreground Jenkins with Ctrl-C. From a normal login shell create the per-user LaunchAgent. Resolve the intended Java 21+, Git and Python first; Android/Web also needs Docker on this `PATH`. The recipe refuses to overwrite an existing plist; use [Operations](OPERATIONS.md) to maintain an existing service.
+After setup, stop foreground Jenkins with Ctrl-C. From a normal login shell create the per-user LaunchAgent. Resolve the intended Java 21+, Git and Python first. Use **Manage Jenkins > Nodes > Built-In Node > Configure** to set executors to **0** after the service starts. The recipe refuses to overwrite an existing plist; use [Operations](OPERATIONS.md) to maintain an existing service.
 
 ```bash
 LABEL="local.flutter-ci.jenkins"
@@ -298,7 +300,7 @@ This is a login service, not a pre-login boot service. Online status only proves
 <a id="mac-docker"></a>
 ## macOS: add Android and Web containers
 
-Skip for an iOS-only agent attached to a controller with existing Linux infrastructure.
+Run this section only on a separate Android/Web worker Mac, not the controller. Skip for an iOS-only worker.
 
 Install [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/). Review RAM allocation: the earlier Mac recipe suggested 10-12 GB if the host can spare it, while larger Docker hosts start with 12-16 GB. Leave RAM for macOS/Xcode and increase capacity or reduce concurrency when builds exhaust memory. On Apple Silicon enable an available amd64 emulation backend; the image remains `linux/amd64` regardless of backend.
 
@@ -330,7 +332,7 @@ nano .env
 
 These are infrastructure settings, never credentials. Match the Mac agent's exact Flutter version. Editing `.env` does not update an existing image: rebuild and verify it. The image is `flutter-ci:1.0`; set each job's `FLUTTER_IMAGE` if choosing another.
 
-The Flutter recipe includes Ubuntu 24.04, the selected Flutter/Dart SDK (packaged Flutter 3.47.0; verify the bundled Dart version with the smoke check), Java 17, Android platform 36/build tools, Ruby, Bundler 4.0.20, Node.js 22 and Firebase CLI 15.29.0. The runner invokes Flutter directly. Native Ruby dependencies are central in `scripts/ios/Gemfile`; Fastlane uploads use `scripts/upload/Gemfile`. The image still includes Firebase CLI, but distribution uses the locked Fastlane Firebase plugin. Uploads require the per-job settings and credentials in [Configuration](CONFIGURATION.md#firebase).
+The Ubuntu 24.04 Flutter image includes the selected Flutter/Dart SDK, Java 17, Android platform 36/build tools, Python 3, Ruby and Bundler 4.0.20. Distribution uses the locked Fastlane Firebase plugin. If an app-specific build hook needs Node.js or the Firebase CLI, supply a worker image with that dependency through `FLUTTER_IMAGE`. [Upload configuration](CONFIGURATION.md#firebase)
 
 `JENKINS_BASE_IMAGE` and `JENKINS_HTTP_PORT` describe the unused Docker controller service; they do not configure the native Java process above. Do not start that service on this Mac. Upstream downloads/packages can change: image recipes are not byte-for-byte locks. For a fleet, validate reviewed images once, publish to your registry and pin approved digests. Updating an image does not migrate Jenkins.
 
@@ -346,8 +348,8 @@ docker compose --profile tools config --quiet
 docker compose --profile tools build flutter-ci
 docker image inspect flutter-ci:1.0 --format '{{.Architecture}}/{{.Os}}'
 docker run --rm flutter-ci:1.0 bash -c 'set -e
-  uname -m; flutter --version; java -version
-  ruby --version; bundle --version; node --version; firebase --version'
+  uname -m; flutter --version; java -version; python3 --version
+  ruby --version; bundle --version'
 ```
 
 Expect `amd64/linux` and the selected Flutter version. The Jenkins image/service is unused on this path; do not start it. Apple Silicon runs these tools through emulation, so cold builds can take longer. The `tools` profile builds the image without running it as a service. Initial downloads span several gigabytes. Provision only where authorized to accept the Android SDK licenses accepted by the image build.
@@ -380,24 +382,9 @@ fi
 
 The count must be nonzero. For an existing in-use/damaged cache use the paused, targeted recovery in [Operations](OPERATIONS.md), not this initialization recipe. Never reset shared caches during builds. `gradle-cache` and `flutter-upload-gems` are created when used; their target paths do not contain the prepopulated Pub tree. Upload dependencies use a separate bundle cache.
 
-### Verify controller access to Docker
+### Verify worker access to Docker
 
-Check the controller's saved environment resolves Docker/Git:
-
-```bash
-python3 - <<'PY'
-import os, plistlib
-path = os.path.expanduser("~/Library/LaunchAgents/local.flutter-ci.jenkins.plist")
-with open(path, "rb") as source:
-    search = plistlib.load(source)["EnvironmentVariables"]["PATH"].split(":")
-for tool in ("docker", "git"):
-    print(tool, [entry for entry in search if os.path.exists(os.path.join(entry, tool))] or "MISSING")
-PY
-```
-
-Docker CLI may be in `/usr/local/bin` or a user-specific location; use the actual `command -v docker` result. If missing, follow [Operations](OPERATIONS.md) to update/reload the owned service from a correctly configured shell. Changing an interactive `PATH` alone does not update a service. Desktop must share the Jenkins workspace and selected temporary credential-file paths with Linux containers; the pipeline mounts only selected host credentials read-only.
-
-Under **Manage Jenkins > Nodes > Built-In Node > Configure**, use one executor and allow builds there. The original Mac recipe offered a second executor, but use it only after validating capacity/concurrency; a 16 GB Mac also running Xcode should start with one. Set jobs to `LINUX_AGENT_LABEL=built-in`, `MACOS_AGENT_LABEL=flutter-macos`, `FLUTTER_IMAGE=flutter-ci:1.0`.
+On the separate worker, verify `docker version`, `python3 --version` and a workspace bind-mount probe as described in [the isolation guide](ISOLATION.md). Configure the worker label `flutter-linux` with one exclusive executor. The separate `flutter-counter` agent is required even for an iOS-only job. See [counter agent setup](ISOLATION.md#counter-agent).
 
 <a id="first-build"></a>
 ## Create jobs and verify the first builds
@@ -408,5 +395,5 @@ Suggested first checks on Mac: `PLATFORM=ios`, `BUILD_MODE=debug` (unsigned simu
 
 Uploads stay `none` until configured. Provider credentials are separate from signing credentials. Firebase iOS needs a suitable signed export/device provisioning; App Store Connect needs `app-store-connect` export and its own API-key JSON. App Store Connect uploading does not submit App Review or release publicly. Firebase uploading does not make an unregistered device eligible for installation. Google Play publication depends on the configured track/status. Uploads follow artifact archival; [Configuration](CONFIGURATION.md#uploads) gives exact conditions.
 
-Run once to establish the app SCM polling baseline; repeat after changing app repository/branch. Track the exact queue/build number and verify archived artifacts, native names/IDs, intended signing and saved settings. Verify an authorized app update triggers the selected job; do not push an unrequested test app commit. [Operations](OPERATIONS.md) records dated evidence and remaining integration checks. Tool/image/startup/stub success does not prove Git authentication, Android/iOS compilation, signing, service uploads, webhooks or Mac compatibility.
+Run once to establish the app SCM polling baseline; repeat after changing app repository/branch. Track the exact queue/build number and verify archived artifacts, native names/IDs, intended signing and saved settings. Verify an authorized app update triggers the selected job; do not push an unrequested test app commit. [Validation](VALIDATION.md) records dated evidence and remaining integration checks. Tool/image/startup/stub success does not prove Git authentication, Android/iOS compilation, signing, service uploads, webhooks or Mac compatibility.
 

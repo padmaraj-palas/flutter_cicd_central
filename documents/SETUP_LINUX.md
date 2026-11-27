@@ -1,6 +1,6 @@
 # Linux (Ubuntu) host setup
 
-This guide sets up a Docker Jenkins controller and the Linux image for Android and Web on Linux (Ubuntu). iOS uses a separate native Mac agent. Follow this guide once per host, then use [Configuration](CONFIGURATION.md) for jobs and [Operations](OPERATIONS.md) for troubleshooting, backups and validation evidence.
+This guide sets up a Docker Jenkins controller and the Linux image for Android and Web on Linux (Ubuntu). iOS uses a separate native Mac agent. Follow this guide once per host, then use [Configuration](CONFIGURATION.md) for jobs, [Operations](OPERATIONS.md) for troubleshooting/backups, and [Validation](VALIDATION.md) for build evidence.
 
 Other hosts: [Windows/WSL](SETUP_WINDOWS_WSL.md), [macOS](SETUP_MACOS.md).
 
@@ -16,17 +16,17 @@ Other hosts: [Windows/WSL](SETUP_WINDOWS_WSL.md), [macOS](SETUP_MACOS.md).
 <a id="prepare"></a>
 ## Requirements and preparation
 
-All CI files stay in this central repository. Jenkins checks out tooling and the app separately, adapts only its disposable app checkout and never commits or pushes app changes. Publish this repository to a Git host Jenkins can reach. Have the app repository URL/branch, display name, Android application ID and iOS bundle ID ready. Credentials belong in Jenkins or protected host bindings; configuration contains credential IDs only.
+All CI files stay in this central repository. Jenkins checks out tooling and the app separately, adapts only its disposable app checkout and never commits or pushes app changes. Publish this repository to a Git host Jenkins can reach. Each job supplies its own Flutter source through `APP_REPOSITORY_URL` and `APP_BRANCH`. Add the job’s public Dart defines and the native IDs required for its selected platforms. Credentials belong in Jenkins or protected host bindings; configuration contains credential IDs only.
 
-Android/Web use Linux containers on every path. iOS needs a Mac and full Xcode. The pipeline detects a container named `jenkins` on the selected Docker daemon: when present it uses `--volumes-from jenkins`; otherwise it bind-mounts the host workspace at the same absolute path. Changing a label alone does not provision a remote Docker worker or repair its workspace mounts.
+Every job uses the [trusted counter agent](ISOLATION.md#counter-agent) for persistent build numbers. The controller has zero executors. Android/Web use a separate Docker worker, and iOS runs on a separate Mac.
 
 The containerized recipes target x86-64, not ARM Windows/Linux or Windows containers. For a Mac controller, use the separate [Mac guide](SETUP_MACOS.md); Apple Silicon uses amd64 emulation. [Operations](OPERATIONS.md) preserves reported timings and the limits of recorded integration evidence.
 
 Start with 4+ CPU cores, 12-16 GB RAM available to Docker and 100 GB free SSD for one Docker build at a time. These are sizing recommendations, not guaranteed minima. Caches, image layers and archived artifacts grow over time. Serialize heavy builds.
 
-Provide outbound access to Docker Hub, Ubuntu/Debian/Docker package repositories, GitHub, Google Flutter/Android downloads, Pub, Maven/Gradle, RubyGems, npm/NodeSource, Jenkins update/download sites, your Git server and selected upload service APIs. Configure corporate proxies/custom CA certificates in the host and relevant images when required.
+Provide outbound access to Docker Hub, Ubuntu/Debian/Docker package repositories, GitHub, Google Flutter/Android downloads, Pub, Maven/Gradle, RubyGems, Jenkins update/download sites, your Git server and selected upload service APIs. Configure corporate proxies/custom CA certificates in the host and relevant images when required.
 
-Jenkins and trusted build code control the Docker host through its socket. The supplied containerized controller runs as root to match build-output ownership. Use only trusted repositories/pipeline code, keep authentication enabled and retain the localhost HTTP binding. No inbound-agent TCP port is published. A remote Mac needs an authenticated route, such as an SSH tunnel or a deliberately configured TLS reverse proxy supporting WebSockets. Localhost-only Jenkins does not receive public webhooks; use Poll SCM until ingress is configured.
+The controller does not run app builds or expose its Docker socket. Use separate worker hosts and keep authentication enabled with the localhost HTTP binding. Remote agents need an authenticated route such as an SSH tunnel or TLS reverse proxy supporting WebSockets; use Poll SCM until ingress is configured.
 
 **Choose the controller path before starting.** For an existing instance preserve its home/jobs/credentials and use the [existing-controller helper](CONFIGURATION.md#automation). For a new Docker controller choose either the [manual wizard](#docker-controller) or [guarded bootstrap](#fresh-bootstrap), never both. Bootstrap requires a new empty home and must not be mounted into an existing controller.
 
@@ -57,7 +57,7 @@ docker compose version
 docker run --rm hello-world
 ```
 
-Linux/WSL hosts do not need native Flutter, Android Studio, Java, Ruby or Fastlane; those run in images. Python 3.10+ is needed where you run optional setup helpers.
+The Jenkins controller uses Java in its image. The Linux worker and the counter agent need host Java and Git for the Jenkins agent, and Python 3.10+ for central helpers. Flutter, Android SDK and Ruby builds run in the worker image.
 
 <a id="checkout"></a>
 ## Get the central repository
@@ -73,9 +73,9 @@ cd ~/ci/flutter-cicd-central
 Replace the placeholder URL; use an existing checkout if already present. No host/CI files go into Flutter repositories. [The host manifest](../manifests/host.csv) lists host deliverables/checksums; preserve `.env.example`, `.dockerignore` and other hidden files when transferring the folder.
 
 <a id="linux-image"></a>
-## Prepare the shared Linux image and caches
+## Prepare the Linux worker image and caches
 
-### Check the host and choose versions
+### Check the worker host and choose versions
 
 On this Linux host, run the read-only preflight from `host/`:
 
@@ -84,7 +84,7 @@ cd ~/ci/flutter-cicd-central/host
 bash check-host.sh
 ```
 
-It checks Docker/Compose, Linux mode, amd64, the local socket/selected daemon match, Compose parsing and absence of a `jenkins` container. If that container exists, preserve it and use the existing-controller path. `bash check-host.sh --allow-existing` is diagnostic, not migration. On the native Mac path use [the Mac preflight](SETUP_MACOS.md#mac-prerequisites); this Linux guard intentionally refuses Apple Silicon.
+It checks Docker/Compose, Linux mode, amd64, Compose parsing and absence of a `jenkins` container. If that container exists, preserve it and use the existing-controller path. `bash check-host.sh --allow-existing` is diagnostic, not migration. On the native Mac path use [the Mac preflight](SETUP_MACOS.md#mac-prerequisites); this Linux guard intentionally refuses Apple Silicon.
 
 From `host/`, preserve an existing `.env` or create it once:
 
@@ -102,39 +102,34 @@ nano .env
 
 These are infrastructure settings, never credentials. Match the Mac agent's exact Flutter version. Editing `.env` does not update an existing image: rebuild and verify it. The containerized controller must remain named `jenkins`. The image is `flutter-ci:1.0`; set each job's `FLUTTER_IMAGE` if choosing another.
 
-The Flutter recipe includes Ubuntu 24.04, the selected Flutter/Dart SDK (packaged Flutter 3.47.0; verify the bundled Dart version with the smoke check), Java 17, Android platform 36/build tools, Ruby, Bundler 4.0.20, Node.js 22 and Firebase CLI 15.29.0. The runner invokes Flutter directly. Native Ruby dependencies are central in `scripts/ios/Gemfile`; Fastlane uploads use `scripts/upload/Gemfile`. The image still includes Firebase CLI, but distribution uses the locked Fastlane Firebase plugin. Uploads require the per-job settings and credentials in [Configuration](CONFIGURATION.md#firebase).
+The Ubuntu 24.04 Flutter image includes the selected Flutter/Dart SDK, Java 17, Android platform 36/build tools, Python 3, Ruby and Bundler 4.0.20. Distribution uses the locked Fastlane Firebase plugin. If an app-specific build hook needs Node.js or the Firebase CLI, supply a worker image with that dependency through `FLUTTER_IMAGE`. [Upload configuration](CONFIGURATION.md#firebase)
 
-The Jenkins image adds Docker CLI, Git and the versioned [plugin set](../host/jenkins/plugins.txt), preserving the setup wizard/authentication ([official image documentation](https://github.com/jenkinsci/docker/blob/master/README.md)). Upstream packages/downloads can change: recipes are not byte-for-byte image locks. For a fleet, build/validate once, publish reviewed images to your registry and pin approved digests. Image/plugin changes do not automatically migrate an existing controller.
+The Jenkins image includes Git and the versioned [plugin set](../host/jenkins/plugins.txt), preserving the setup wizard/authentication ([official image documentation](https://github.com/jenkinsci/docker/blob/master/README.md)). Upstream packages/downloads can change: recipes are not byte-for-byte image locks. For a fleet, build/validate once, publish reviewed images to your registry and pin approved digests. Image/plugin changes do not automatically migrate an existing controller.
 
 ### Build and smoke-check
 
-For a new Linux/WSL Docker controller, from `host/`:
+On a new Linux/WSL controller host, from `host/`:
 
 ```bash
-docker compose --profile tools config --quiet
-docker compose --profile tools build flutter-ci jenkins
-docker image inspect flutter-ci:1.0 --format '{{.Id}}'
-docker image inspect flutter-cicd-jenkins:1.0 --format '{{.Id}}'
+docker compose config --quiet
+docker compose build jenkins
+docker run --rm --entrypoint bash flutter-cicd-jenkins:1.0 -ec 'java -version; git --version'
 ```
 
-`flutter-ci` is build-only under the `tools` profile, not a running service. Wait for success; initial downloads span several gigabytes. Provision only where authorized to accept the Android SDK licenses accepted by the image build.
+On the separate Android/Web worker, from its own `host/` checkout, build and verify
+the image selected by the job. The initial downloads span several gigabytes and
+the image build accepts the Android SDK licenses.
 
 ```bash
-docker run --rm flutter-ci:1.0 bash -c 'set -e
-  flutter --version; java -version; ruby --version
-  bundle --version; sdkmanager --version; node --version; firebase --version'
-```
-
-For the Docker-controller path also check:
-
-```bash
-docker run --rm --entrypoint bash flutter-cicd-jenkins:1.0 -c 'set -e
-  java -version; git --version; docker --version'
+docker compose --profile tools build flutter-ci
+docker run --rm flutter-ci:1.0 bash -ec '
+  flutter --version; java -version; python3 --version; ruby --version
+  bundle --version; sdkmanager --version'
 ```
 
 ### Provision caches before the first build
 
-Install the baseline NDK in its named cache, replacing the version if the app needs another:
+On the Android/Web worker, install the baseline NDK in its named cache, replacing the version if the app needs another:
 
 ```bash
 docker run --rm -v flutter-ndk-cache:/opt/android-sdk/ndk \
@@ -186,19 +181,7 @@ docker exec jenkins cat /var/jenkins_home/secrets/initialAdminPassword
 
 Enter it in the wizard, select suggested plugins, create an administrator and set the reachable Jenkins URL. Keep the password out of source control/shared logs. Verify Pipeline, Git and Timestamper are enabled under **Manage Jenkins > Plugins > Installed**.
 
-Under **Manage Jenkins > Nodes > Built-In Node > Configure**, set one executor, allow builds and retain `/var/jenkins_home/workspace`. Save. This matches `LINUX_AGENT_LABEL=built-in` and shares its workspace volume. One executor serializes jobs using it; also avoid heavy overlapping work on other agents sharing the physical host.
-
-Verify inside the controller, not only on the Docker host:
-
-```bash
-docker exec jenkins docker version
-docker exec jenkins docker image inspect flutter-ci:1.0 --format '{{.Id}}'
-docker exec jenkins sh -c 'mkdir -p /var/jenkins_home/workspace/host-check && printf "shared-workspace-ok\n" > /var/jenkins_home/workspace/host-check/probe.txt'
-docker exec jenkins docker run --rm --volumes-from jenkins \
-  -w /var/jenkins_home/workspace/host-check flutter-ci:1.0 cat probe.txt
-```
-
-The last command must print `shared-workspace-ok`, proving daemon and workspace access. Do not `chmod 777` the socket. Converting to non-root requires aligning socket permissions, build user and workspace ownership together.
+Under **Manage Jenkins > Nodes > Built-In Node > Configure**, set the number of executors to **0**. Provision the [trusted counter agent](ISOLATION.md#counter-agent) with label `flutter-counter` and the [Android/Web worker](ISOLATION.md#android-web-worker) with label `flutter-linux`. Each worker has its own host and service account.
 
 The default Compose project stores jobs, credentials, workspaces/history/artifacts in `flutter-cicd_jenkins_home`. Changing project name can select another volume and make Jenkins appear empty. Routine restart preserves it; `docker compose down --volumes` deletes it. [Operations](OPERATIONS.md) contains restart, backup, retention and upgrade procedures. Continue to [jobs](#first-build), or add a Mac for iOS.
 
@@ -218,7 +201,7 @@ Start with `PLATFORM=web`, `BUILD_MODE=debug`, then verify Android. Select iOS o
 
 Uploads stay `none` until configured. Provider credentials are separate from signing credentials. Firebase iOS needs a suitable signed export/device provisioning; App Store Connect needs `app-store-connect` export and its own API-key JSON. App Store Connect uploading does not submit App Review or release publicly. Firebase uploading does not make an unregistered device eligible for installation. Google Play publication depends on the configured track/status. Uploads follow artifact archival; [Configuration](CONFIGURATION.md#uploads) gives exact conditions.
 
-Run once to establish the app SCM polling baseline; repeat after changing app repository/branch. Track the exact queue/build number and verify archived artifacts, native names/IDs, intended signing and saved settings. Verify an authorized app update triggers the selected job; do not push an unrequested test app commit. [Operations](OPERATIONS.md) records dated evidence and remaining integration checks. Tool/image/startup/stub success does not prove Git authentication, Android/iOS compilation, signing, service uploads, webhooks or Mac compatibility.
+Run once to establish the app SCM polling baseline; repeat after changing app repository/branch. Track the exact queue/build number and verify archived artifacts, native names/IDs, intended signing and saved settings. Verify an authorized app update triggers the selected job; do not push an unrequested test app commit. [Validation](VALIDATION.md) records dated evidence and remaining integration checks. Tool/image/startup/stub success does not prove Git authentication, Android/iOS compilation, signing, service uploads, webhooks or Mac compatibility.
 
 <a id="fresh-bootstrap"></a>
 ## Optional fresh Docker controller bootstrap
@@ -244,8 +227,6 @@ Fill every documented field in `answers.json` with the user's confirmed values, 
 Choose the host image/tool versions and HTTP port in the environment before building. The following are the packaged example versions, not application settings:
 
 ```bash
-export FLUTTER_VERSION="3.47.0"
-export ANDROID_CMDLINE_TOOLS_VERSION="15859902"
 export JENKINS_BASE_IMAGE="jenkins/jenkins:2.568.3-jdk21"
 export JENKINS_HTTP_PORT="8080"
 python3 automation/scripts/setup.py validate --config "$CENTRAL_STATE/answers.json"
@@ -289,10 +270,18 @@ volumes:
 YAML
 ```
 
-The override keeps the packaged Docker socket, workspace volume and fixed container name used by the pipeline. It leaves the setup wizard enabled: successful bootstrap marks setup complete itself; if initialization fails before that point, Jenkins retains its normal setup protection. Resolve the combined configuration and inspect its public host paths/ports before starting:
+The override retains the protected Jenkins home and fixed controller name; it must not add a Docker socket or root-user override. It leaves the setup wizard enabled: successful bootstrap marks setup complete itself; if initialization fails before that point, Jenkins retains its normal setup protection. Resolve the combined configuration and inspect its public host paths/ports before starting:
 
 ```bash
 docker compose --project-name flutter-cicd-central -f host/compose.yaml -f "$CENTRAL_STATE/bootstrap.compose.yaml" config --quiet
+```
+
+The read-only bootstrap inputs contain public settings/credential IDs only. Keep
+the state directory private, but make these three files readable by the container's
+non-root Jenkins user (host/container UIDs can differ). Never place secrets in them:
+
+```bash
+chmod 644 "$CENTRAL_STATE/answers.json" "$CENTRAL_STATE/job.xml" "$CENTRAL_STATE/bootstrap.groovy"
 ```
 
 ### Guard the new home and start
@@ -309,12 +298,13 @@ if docker volume inspect "$CENTRAL_JENKINS_VOLUME" >/dev/null 2>&1; then
   printf '%s\n' 'The chosen volume already exists. Choose a new volume name.'
   exit 1
 fi
-docker compose --project-name flutter-cicd-central -f host/compose.yaml -f "$CENTRAL_STATE/bootstrap.compose.yaml" build flutter-ci jenkins
+docker compose --project-name flutter-cicd-central -f host/compose.yaml -f "$CENTRAL_STATE/bootstrap.compose.yaml" build jenkins
 docker volume create --label flutter-cicd-central.bootstrap=true "$CENTRAL_JENKINS_VOLUME"
 docker run --rm --user 0:0 --entrypoint sh -v "$CENTRAL_JENKINS_VOLUME:/var/jenkins_home" flutter-cicd-jenkins:1.0 -ec '
   test -z "$(find /var/jenkins_home -mindepth 1 -maxdepth 1 -print -quit)"
   umask 077
   printf "%s\n" flutter-cicd-central-v1 > /var/jenkins_home/.flutter-cicd-central-fresh-home
+  chown -R "$(id -u jenkins):$(id -g jenkins)" /var/jenkins_home
 '
 docker compose --project-name flutter-cicd-central -f host/compose.yaml -f "$CENTRAL_STATE/bootstrap.compose.yaml" up -d jenkins
 ```
@@ -337,7 +327,7 @@ The new administrator is `flutter-cicd-admin`. Its random password is stored, mo
 
 Keep that value in protected local storage/process bindings. Do not put it into answers, source control, command arguments, chat or build logs. The helper supports Jenkins API tokens through `JENKINS_API_TOKEN`; on this fresh host, its crumb-aware client can also use the bootstrap administrator password in that protected variable.
 
-For an agent operating on this host, the following reads the password internally and uses it without displaying it. Shell tracing is disabled first:
+For an administrator operating on the controller host, the following reads the password internally and uses it without displaying it. Shell tracing is disabled first:
 
 ```bash
 set +x
@@ -347,7 +337,7 @@ JENKINS_API_TOKEN="$(docker exec jenkins cat /var/jenkins_home/secrets/flutter-c
 python3 automation/scripts/setup.py status --config "$CENTRAL_STATE/answers.json"
 ```
 
-Add the required repository/signing credentials in Jenkins using the IDs in the saved job settings, and provision the required Linux/Mac agents. For iOS, use the native Mac host guide and `automation/scripts/macos_agent.py`. Neither bootstrap nor a successful job creation proves that credentials, agents or builds are ready.
+Add the required repository/signing credentials in Jenkins using the IDs in the saved job settings, and provision the [counter agent](ISOLATION.md#counter-agent) and the selected build agents. For iOS, use the native Mac host guide and `automation/scripts/macos_agent.py`. Neither bootstrap nor a successful job creation proves that credentials, agents or builds are ready.
 
 When those prerequisites are ready, explicitly start the first build:
 

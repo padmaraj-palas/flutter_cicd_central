@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from dart_defines import define_arguments, resolve_define_file, validate_define_file, validate_defines
+from build_metadata import app_version, build_number, write_metadata
 
 CENTRAL = Path(__file__).resolve().parents[1]
 
@@ -27,16 +29,11 @@ def quiet(args, **kwargs):
     return result.stdout
 
 def settings(release):
-    keys = ("ENVIRONMENT", "APP_NAME", "IOS_BUNDLE_ID")
-    values = {key: os.environ.get(key, "") for key in keys}
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", values["ENVIRONMENT"]):
-        raise ValueError("ENVIRONMENT must be a safe lowercase name.")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}", values["APP_NAME"]):
-        raise ValueError("APP_NAME must use 1-80 letters, digits, spaces, dots, underscores or hyphens.")
+    values = {"IOS_BUNDLE_ID": os.environ.get("IOS_BUNDLE_ID", ""),
+              "DART_DEFINES": validate_defines(os.environ.get("DART_DEFINES", "{}")),
+              "DART_DEFINE_FILE": validate_define_file(os.environ.get("DART_DEFINE_FILE", ""))}
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", values["IOS_BUNDLE_ID"]):
         raise ValueError("IOS_BUNDLE_ID must be an explicit reverse-domain bundle ID.")
-    if os.environ.get("API_BASE_URL"):
-        values["API_BASE_URL"] = os.environ["API_BASE_URL"]
     signing = {"team_id": os.environ.get("IOS_TEAM_ID", ""),
                "export_method": os.environ.get("IOS_EXPORT_METHOD", ""),
                "signing_style": os.environ.get("IOS_SIGNING_STYLE", ""),
@@ -131,8 +128,12 @@ def signing_session(signing, bundle_id):
 def verify_app(app, values, simulator):
     with (app / "Info.plist").open("rb") as source:
         info = plistlib.load(source)
-    if info.get("CFBundleIdentifier") != values["IOS_BUNDLE_ID"] or info.get("CFBundleDisplayName") != values["APP_NAME"]:
-        raise ValueError("Built iOS bundle ID/display name does not match the selected environment.")
+    if info.get("CFBundleIdentifier") != values["IOS_BUNDLE_ID"]:
+        raise ValueError("Built iOS bundle ID does not match IOS_BUNDLE_ID.")
+    if info.get("CFBundleVersion") != values["CI_APP_BUILD_NUMBER"]:
+        raise ValueError("Built iOS CFBundleVersion does not match the reserved build number.")
+    if info.get("CFBundleShortVersionString") != values["APP_VERSION"]:
+        raise ValueError("Built iOS CFBundleShortVersionString does not match the source app version.")
     supported = info.get("CFBundleSupportedPlatforms", [])
     expected = "iPhoneSimulator" if simulator else "iPhoneOS"
     if expected not in supported:
@@ -140,6 +141,21 @@ def verify_app(app, values, simulator):
     executable = info.get("CFBundleExecutable", "")
     if not executable or Path(executable).name != executable or not (app / executable).is_file():
         raise ValueError("Built app is missing its executable.")
+    return {"app_version": info["CFBundleShortVersionString"],
+            "build_number": info["CFBundleVersion"],
+            "application_id": info["CFBundleIdentifier"]}
+
+def verify_signature(app, signing, child_env):
+    try:
+        run(["codesign", "--verify", "--deep", "--strict", "-R=anchor apple generic", app], env=child_env, capture_output=True, text=True)
+        result = run(["codesign", "-d", "--verbose=4", app], env=child_env, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        raise ValueError("iOS code signature verification failed; the exported app is not accepted.") from None
+    details = (result.stdout or "") + "\n" + (result.stderr or "")
+    teams = re.findall(r"^TeamIdentifier=(.+)$", details, re.M)
+    if re.search(r"^Signature=adhoc\s*$", details, re.M | re.I) or teams != [signing["team_id"]]:
+        raise ValueError("iOS code signature must identify the configured Apple team and must not be ad-hoc.")
+    return {"status": "verified", "team_id": teams[0], "apple_anchor_required": True}
 
 def one_app(directory):
     apps = list(directory.glob("*.app"))
@@ -161,36 +177,41 @@ def build(project):
         raise ValueError("BUILD_MODE must be debug or release.")
     if sys.platform != "darwin":
         raise ValueError("iOS requires native macOS and Xcode.")
+    number = build_number()
     values, signing = settings(mode == "release")
-    environment = values["ENVIRONMENT"]
+    file_path = resolve_define_file(root, values["DART_DEFINE_FILE"])
+    values["CI_APP_BUILD_NUMBER"] = number
+    values["APP_VERSION"] = app_version(root)
     scheme = os.environ.get("IOS_SCHEME", "Runner") or "Runner"
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", scheme):
         raise ValueError("IOS_SCHEME must name an existing shared scheme.")
     flavor = ["--flavor", scheme] if scheme != "Runner" else []
     # Credentials are available only to the signing helper, never application commands.
     child_env = os.environ.copy()
+    child_env.pop("DART_DEFINES", None)
     for key in ("IOS_P12_FILE", "IOS_P12_PASSWORD", "IOS_PROFILE_FILE"):
         child_env.pop(key, None)
     child_env["BUNDLE_GEMFILE"] = str(CENTRAL / "scripts/ios/Gemfile")
-    output = root / f"build/ci/{environment}/{mode}/ios"
+    output = root / f"build/ci/{mode}/ios"
     if not output.resolve().is_relative_to(root):
         raise ValueError("Artifact output escaped the disposable checkout.")
     output.mkdir(parents=True, exist_ok=True)
-    for name in ("SUCCESS", "app.zip", "app.ipa"):
+    for name in ("SUCCESS", "BUILD.json", "app.zip", "app.ipa"):
         (output / name).unlink(missing_ok=True)
     run(["xcodebuild", "-version"])
     run(["xcrun", "--sdk", "iphonesimulator" if mode == "debug" else "iphoneos", "--show-sdk-path"])
     run(["bundle", "exec", "ruby", CENTRAL / "scripts/ios/prepare.rb", root], cwd=root, env=child_env)
-    defines = [f"--dart-define={key}={values[key]}" for key in ("ENVIRONMENT", "APP_NAME", "API_BASE_URL") if key in values]
+    build_args = [f"--build-number={number}", *define_arguments(values["DART_DEFINES"], file_path)]
     if mode == "debug":
         # Clean native output so stale artifacts can never satisfy a successful no-op build.
         simulator = root / "build/ios/iphonesimulator"
         if simulator.exists():
             shutil.rmtree(simulator)
         run(["flutter", "build", "ios", "--simulator", "--debug", "--no-codesign", "--no-pub",
-             *flavor, *defines], cwd=root, env=child_env)
+             *flavor, *build_args], cwd=root, env=child_env)
         app = one_app(simulator)
-        verify_app(app, values, True)
+        verified = verify_app(app, values, True)
+        verified["signature"] = {"status": "unsigned-simulator"}
         run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, output / "app.zip"])
     else:
         with signing_session(signing, values["IOS_BUNDLE_ID"]) as keychain:
@@ -229,7 +250,7 @@ def build(project):
                 for key in ("IOS_P12_FILE", "IOS_P12_PASSWORD", "IOS_PROFILE_FILE"):
                     env.pop(key, None)
                 run(["flutter", "build", "ipa", "--release", "--no-pub", *flavor,
-                     f"--export-options-plist={export}", *defines], cwd=root, env=env)
+                     f"--export-options-plist={export}", *build_args], cwd=root, env=env)
                 artifacts = list((root / "build/ios/ipa").glob("*.ipa"))
                 if len(artifacts) != 1:
                     raise ValueError("Signed IPA export is missing or ambiguous (Flutter can finish after an export failure).")
@@ -240,10 +261,12 @@ def build(project):
                             raise ValueError("Invalid IPA member path.")
                 run(["ditto", "-x", "-k", artifacts[0], extract])
                 app = one_app(extract / "Payload")
-                verify_app(app, values, False)
-                run(["codesign", "--verify", "--deep", "--strict", app])
+                verified = verify_app(app, values, False)
+                verified["signature"] = verify_signature(app, signing, child_env)
                 shutil.copy2(artifacts[0], output / "app.ipa")
-    (output / "SUCCESS").write_text(f"{environment} {mode} ios\n", encoding="utf-8")
+    artifact = output / ("app.zip" if mode == "debug" else "app.ipa")
+    write_metadata(output, root, "ios", verified=verified, artifact=artifact)
+    (output / "SUCCESS").write_text(f"{mode} ios\n", encoding="utf-8")
     print(f"Verified iOS {mode} artifact: {output}")
 
 if __name__ == "__main__":
@@ -252,7 +275,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         build(args.project)
-    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
-        # CalledProcessError for security calls is never propagated (quiet() redacts it).
+    except subprocess.CalledProcessError as error:
+        print(f"ERROR: Build tool exited with status {error.returncode}.", file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, KeyError, OSError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)

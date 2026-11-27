@@ -18,17 +18,8 @@ case "$architecture" in
   x86_64|amd64) ;;
   *) echo "This starter requires an amd64 Docker host; found $architecture." >&2; exit 1 ;;
 esac
-[[ -S /var/run/docker.sock ]] || {
-  echo "Expected /var/run/docker.sock. Use the local Linux daemon or WSL2 Docker Desktop integration." >&2
-  exit 1
-}
-# Compose mounts this local socket. Confirm that the CLI is using the same daemon.
-selected_id="$(docker info --format '{{.ID}}')"
-socket_id="$(docker --host unix:///var/run/docker.sock info --format '{{.ID}}')"
-[[ "$selected_id" == "$socket_id" ]] || {
-  echo "Selected Docker context differs from /var/run/docker.sock." >&2
-  exit 1
-}
+# The controller no longer mounts the host Docker socket. Use the selected
+# Docker context only for provisioning; workers have their own daemon.
 script_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 docker compose -f "$script_root/compose.yaml" --profile tools config --quiet
 if docker container inspect jenkins >/dev/null 2>&1; then

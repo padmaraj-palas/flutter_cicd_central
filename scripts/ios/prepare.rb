@@ -6,11 +6,9 @@ require 'pathname'
 
 abort 'Usage: prepare.rb PROJECT' unless ARGV.length == 1
 root = File.realpath(ARGV[0])
-name = ENV.fetch('APP_NAME', '')
 bundle_id = ENV.fetch('IOS_BUNDLE_ID', '')
 scheme_name = ENV.fetch('IOS_SCHEME', 'Runner')
 scheme_name = 'Runner' if scheme_name.empty?
-abort 'Invalid APP_NAME' unless name.match?(/\A[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}\z/)
 abort 'Invalid IOS_BUNDLE_ID' unless bundle_id.match?(/\A[A-Za-z0-9][A-Za-z0-9-]*(\.[A-Za-z0-9][A-Za-z0-9-]*)+\z/)
 abort 'Invalid IOS_SCHEME' unless scheme_name.match?(/\A[A-Za-z][A-Za-z0-9_-]*\z/)
 project_path = File.join(root, 'ios/Runner.xcodeproj')
@@ -43,19 +41,14 @@ plists = runner.build_configurations.map do |config|
   abort 'Info.plist must be an existing file inside the checkout' unless File.file?(path) && File.realpath(path).start_with?(root + File::SEPARATOR)
   path
 end.uniq
-# Localized display names can override Info.plist at runtime; do not silently ship an old name.
-abort 'Localized InfoPlist.strings require a reviewed central app-name adapter' unless Dir.glob(File.join(root, 'ios/**/*.lproj/InfoPlist.strings')).empty?
 # Read all inputs before saving; leave signing, namespace, dependencies and schemes intact.
 contents = plists.to_h { |path| [path, Xcodeproj::Plist.read_from_path(path)] }
 runner.build_configurations.each do |config|
   config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = bundle_id
-  config.build_settings['CI_APP_NAME'] = name
-  config.build_settings['INFOPLIST_KEY_CFBundleDisplayName'] = name
 end
 contents.each do |path, info|
   info['CFBundleIdentifier'] = '$(PRODUCT_BUNDLE_IDENTIFIER)'
-  info['CFBundleDisplayName'] = '$(CI_APP_NAME)'
   Xcodeproj::Plist.write_to_path(info, path)
 end
 project.save
-puts 'Applied Jenkins app name and iOS bundle ID to the disposable checkout.'
+puts 'Applied the configured iOS bundle ID to the disposable checkout.'

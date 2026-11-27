@@ -1,5 +1,8 @@
 # Flutter CI/CD - Agent Handover and Continuation Guide
 
+> Historical handover. For current job setup, see the [configuration guide](../documents/CONFIGURATION.md).
+> Application identifiers from the proof of concept have been removed.
+>
 > Purpose: Give this file to a coding agent working in the Flutter
 > repository. It describes the original production requirement, the POC
 > completed so far, architecture decisions, and the next implementation
@@ -148,7 +151,6 @@ itself is containerized. POC workaround: `--volumes-from jenkins`.
 
 ## 8. SCM POC
 
-Current repo: `https://github.com/padmaraj-palas/ci_cd_test.git`.
 Original production SCM is GitLab, but core pipeline must be
 SCM-neutral.
 
@@ -171,7 +173,7 @@ behavior.
 ## 10. Current Project Layout
 
 ``` text
-CI_CD/
+<flutter-project>/
 ├── android/
 ├── ios/
 ├── lib/
@@ -182,8 +184,7 @@ CI_CD/
 └── Jenkinsfile
 ```
 
-There is no `example/` app. Old `$WORKSPACE/example` references are
-obsolete.
+This proof of concept used the repository root.
 
 ## 11. Current POC Pipeline
 
@@ -206,7 +207,7 @@ Android/iOS/Web.
 ## 13. Target Repository Structure
 
 ``` text
-CI_CD/
+<flutter-project>/
 ├── android/
 │   └── fastlane/Fastfile
 ├── ios/
@@ -236,10 +237,10 @@ All three files expose the same keys. Example testing:
 
 ``` bash
 ENVIRONMENT=testing
-APP_NAME="CI CD Test - Testing"
+APP_NAME="<application display name>"
 API_BASE_URL="https://api-testing.example.com"
-ANDROID_APPLICATION_ID="com.company.cicdtest.testing"
-IOS_BUNDLE_ID="com.company.cicdtest.testing"
+ANDROID_APPLICATION_ID="<Android application ID>"
+IOS_BUNDLE_ID="<iOS bundle ID>"
 WEB_HOST="testing.example.com"
 FIREBASE_PROJECT="company-testing"
 FEATURE_NEW_DASHBOARD="true"

@@ -4,13 +4,13 @@ import re
 CHOICES = {
     "ANDROID_UPLOAD_DESTINATION": ("none", "firebase", "google"),
     "IOS_UPLOAD_DESTINATION": ("none", "firebase", "appstore"),
-    "WEB_UPLOAD_DESTINATION": ("none",),
+    "WEB_UPLOAD_DESTINATION": ("none", "acr"),
     "GOOGLE_PLAY_TRACK": ("internal", "alpha", "beta", "production"),
     "GOOGLE_PLAY_RELEASE_STATUS": ("draft", "completed"),
 }
-CREDENTIALS = ("FIREBASE_CREDENTIALS_ID", "GOOGLE_PLAY_CREDENTIALS_ID", "APPSTORE_API_KEY_CREDENTIALS_ID")
+CREDENTIALS = ("FIREBASE_CREDENTIALS_ID", "GOOGLE_PLAY_CREDENTIALS_ID", "APPSTORE_API_KEY_CREDENTIALS_ID", "ACR_CREDENTIALS_ID")
 DEFAULTS = {key: choices[0] for key, choices in CHOICES.items()}
-DEFAULTS.update(dict.fromkeys((*CREDENTIALS, "FIREBASE_ANDROID_APP_ID", "FIREBASE_IOS_APP_ID", "FIREBASE_GROUPS", "UPLOAD_RELEASE_NOTES"), ""))
+DEFAULTS.update(dict.fromkeys((*CREDENTIALS, "FIREBASE_ANDROID_APP_ID", "FIREBASE_IOS_APP_ID", "FIREBASE_GROUPS", "UPLOAD_RELEASE_NOTES", "ACR_LOGIN_SERVER", "WEB_IMAGE_REPOSITORY", "WEB_IMAGE_TAG"), ""))
 
 
 def android_artifact_type(values):
@@ -40,12 +40,21 @@ def validate(values):
         raise ValueError("FIREBASE_GROUPS must contain comma-separated group aliases without spaces.")
     if len(result["UPLOAD_RELEASE_NOTES"]) > 500:
         raise ValueError("UPLOAD_RELEASE_NOTES must be at most 500 characters.")
+    if result["ACR_LOGIN_SERVER"] and not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+", result["ACR_LOGIN_SERVER"]):
+        raise ValueError("ACR_LOGIN_SERVER must be the registry DNS hostname without scheme, port or path.")
+    if result["WEB_IMAGE_REPOSITORY"] and not re.fullmatch(r"[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*", result["WEB_IMAGE_REPOSITORY"]):
+        raise ValueError("WEB_IMAGE_REPOSITORY must be a lowercase Docker repository path.")
+    if result["WEB_IMAGE_TAG"] and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,39}", result["WEB_IMAGE_TAG"]):
+        raise ValueError("WEB_IMAGE_TAG must be an optional Docker tag prefix of at most 40 characters; CI always appends a unique suffix.")
     selected = result.get("PLATFORM", "")
     if selected not in ("android", "ios", "web", "all"):
         raise ValueError("PLATFORM must be android, ios, web or all.")
     def require(key):
         if not result.get(key):
             raise ValueError(f"{key} is required for the selected upload destination.")
+    if selected in ("web", "all") and result["WEB_UPLOAD_DESTINATION"] == "acr":
+        for key in ("ACR_LOGIN_SERVER", "ACR_CREDENTIALS_ID", "WEB_IMAGE_REPOSITORY"):
+            require(key)
     for platform in ("android", "ios"):
         if selected not in (platform, "all"):
             continue

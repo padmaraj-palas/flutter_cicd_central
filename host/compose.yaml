@@ -19,9 +19,8 @@ services:
       args:
         JENKINS_BASE_IMAGE: ${JENKINS_BASE_IMAGE:-jenkins/jenkins:2.568.3-jdk21}
     container_name: jenkins
-    # Matches the root Flutter build containers' workspace ownership.
-    # This POC runs trusted builds on the built-in node.
-    user: "0:0"
+    # Controller runs as the image's unprivileged jenkins user.
+    # Build agents own their Docker daemons; never mount one into the controller.
     restart: unless-stopped
     ports:
       - "127.0.0.1:${JENKINS_HTTP_PORT:-8080}:8080"
@@ -29,7 +28,6 @@ services:
       JAVA_OPTS: "-Djava.awt.headless=true -Xms256m -Xmx1g"
     volumes:
       - jenkins_home:/var/jenkins_home
-      - /var/run/docker.sock:/var/run/docker.sock
     logging:
       driver: json-file
       options:

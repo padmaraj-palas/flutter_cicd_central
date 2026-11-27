@@ -5,6 +5,10 @@ def selectedFlavor = System.getenv('ANDROID_FLAVOR') ?: ''
 if (!(selectedId ==~ /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/)) {
     throw new GradleException('ANDROID_APPLICATION_ID must be a valid reverse-domain application ID.')
 }
+def ciBuildNumber = System.getenv('CI_APP_BUILD_NUMBER') ?: ''
+if (!(ciBuildNumber ==~ /[1-9][0-9]{0,9}/) || ciBuildNumber.toLong() > 2100000000L) {
+    throw new GradleException('CI_APP_BUILD_NUMBER must be reserved by the central allocator.')
+}
 def components = project.extensions.findByName('androidComponents')
 if (components == null || !project.plugins.hasPlugin('com.android.application')) {
     throw new GradleException('Central Flutter CI requires an Android application module with AGP 7.0+.')
@@ -17,9 +21,11 @@ components.finalizeDsl { androidDsl ->
     if ((!flavors.isEmpty() && !flavors.contains(selectedFlavor)) || (flavors.isEmpty() && selectedFlavor)) {
         throw new GradleException('ANDROID_FLAVOR must select an existing flavor, or be empty for an unflavored app.')
     }
+    androidDsl.defaultConfig.versionCode = ciBuildNumber.toInteger()
     androidDsl.defaultConfig.applicationId = selectedId
     androidDsl.defaultConfig.applicationIdSuffix = ''
     androidDsl.productFlavors.each {
+        it.versionCode = ciBuildNumber.toInteger()
         it.applicationId = selectedId
         it.applicationIdSuffix = ''
     }

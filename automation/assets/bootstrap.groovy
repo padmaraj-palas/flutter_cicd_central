@@ -1,7 +1,8 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import hudson.model.User
-import hudson.security.FullControlOnceLoggedInAuthorizationStrategy
+import hudson.security.GlobalMatrixAuthorizationStrategy
+import org.jenkinsci.plugins.matrixauth.PermissionEntry
 import hudson.security.HudsonPrivateSecurityRealm
 import hudson.security.csrf.DefaultCrumbIssuer
 import jenkins.install.InstallState
@@ -97,11 +98,13 @@ if (!(password ==~ /[A-Za-z0-9_-]{43}/)) throw new IllegalStateException('Invali
 def realm = new HudsonPrivateSecurityRealm(false)
 if (!existingAdmin) realm.createAccount(adminName, password)
 instance.setSecurityRealm(realm)
-def authorization = new FullControlOnceLoggedInAuthorizationStrategy()
-authorization.setAllowAnonymousRead(false)
+def authorization = new GlobalMatrixAuthorizationStrategy()
+// Typed user entry: authenticating alone grants no permissions.
+authorization.add(Jenkins.ADMINISTER, PermissionEntry.user(adminName))
 instance.setAuthorizationStrategy(authorization)
 instance.setCrumbIssuer(new DefaultCrumbIssuer(false))
-instance.setNumExecutors(1)
+// Trusted counter operations and app builds use separate external agents.
+instance.setNumExecutors(0)
 instance.save()
 def location = JenkinsLocationConfiguration.get()
 location.setUrl(answers.jenkins.url)

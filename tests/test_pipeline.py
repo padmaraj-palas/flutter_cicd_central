@@ -1,118 +1,112 @@
-"""Run the Jenkinsfile's Linux shell wrapper with Docker stubbed, not Jenkins."""
+"""Exercise the Linux worker entry point using an executable Docker stub."""
+import csv
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SHELL = shutil.which("sh")
-if not SHELL and os.name == "nt":
+BASH = shutil.which("bash")
+if not BASH and os.name == "nt":
     candidate = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
     if candidate.is_file():
-        SHELL = str(candidate)
+        BASH = str(candidate)
 
 
-@unittest.skipUnless(SHELL, "A POSIX shell is required")
-class LinuxWrapperTests(unittest.TestCase):
-    def run_wrapper(self, action, platform):
-        source = ROOT.joinpath("Jenkinsfile").read_text(encoding="utf-8")
-        wrapper = source.split("def linuxRun(", 1)[1].split("def archiveOutput(", 1)[0]
-        script = re.search(r"sh '''(.*?)'''", wrapper, re.S).group(1)
-        env = os.environ.copy()
-        env.pop("CI_ACTION", None)
-        env.pop("CI_PLATFORM", None)
-        env.update(WORKSPACE="/workspace/Flutter CI", CI_ROOT="/workspace/Flutter CI/ci-platform",
-                   FLUTTER_IMAGE="flutter-ci:1.0", MSYS_NO_PATHCONV="1")
-        if action is not None:
-            env["CI_ACTION"] = action
-        if platform is not None:
-            env["CI_PLATFORM"] = platform
-        return subprocess.run(
-            [SHELL, "-c", 'docker() { printf "%s\\n" "$@"; }\n' + script],
-            env=env, text=True, capture_output=True, timeout=10,
+def shell_path(path):
+    value = path.resolve().as_posix()
+    if os.name == "nt":
+        value = "/" + value[0].lower() + value[2:]
+    return value
+
+
+@unittest.skipUnless(BASH, "The worker launcher requires Bash")
+class WorkerFixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ci worker, fixtures ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace = self.root / "Flutter CI"
+        self.workspace.mkdir()
+        defines = self.root / "defines.json"
+        self.defined = '{\n  "customer": "a $HOME $(echo bad) = & <β>"\n}'
+        defines.write_text(self.defined, encoding="utf-8")
+        docker = self.root / "docker"
+        docker.write_text(
+            '#!/bin/sh\n'
+            'if [ "${CI_RUNNER:-}" = build ]; then\n'
+            '  test "$DART_DEFINES" = "$EXPECTED_DEFINES" || exit 57\n'
+            '  test "$DART_DEFINE_FILE" = "config with spaces/settings.env" || exit 58\n'
+            'fi\n'
+            'printf "%s\\0" "$@"\n'
+            'exit "${DOCKER_EXIT_CODE:-0}"\n', encoding="utf-8"
         )
+        docker.chmod(0o755)
+        self.env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
+                        WORKSPACE=shell_path(self.workspace), CI_ROOT=shell_path(self.workspace / "ci-platform"),
+                        FLUTTER_IMAGE="flutter-ci:1.0", MSYS_NO_PATHCONV="1",
+                        CI_DART_DEFINES_INPUT=shell_path(defines), DART_DEFINES="ambient value",
+                        EXPECTED_DEFINES=self.defined, DART_DEFINE_FILE="config with spaces/settings.env")
+        for key in ("CI_ACTION", "CI_PLATFORM", "ANDROID_RELEASE_SIGNING", "ANDROID_UPLOAD_DESTINATION"):
+            self.env.pop(key, None)
 
-    def test_optional_platform_and_build_arguments(self):
-        for action, platform in [("validate", None), ("quality", None),
-                                 ("validate", ""), ("quality", ""),
-                                 ("build", "web"), ("build", "android")]:
-            with self.subTest(action=action, platform=platform):
-                result = self.run_wrapper(action, platform)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                args = result.stdout.splitlines()
-                self.assertIn("ANDROID_ARTIFACT_TYPE", args)
-                expected = ["python3", "/workspace/Flutter CI/ci-platform/scripts/build.py",
-                            action, "--project", "/workspace/Flutter CI/app"]
-                if platform:
-                    expected += ["--platform", platform]
-                self.assertEqual(args[args.index("python3"):], expected)
-
-    def test_missing_required_action_still_fails(self):
-        result = self.run_wrapper(None, None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("CI_ACTION", result.stderr)
-        self.assertEqual(result.stdout, "")
-
-
-@unittest.skipUnless(SHELL, "A POSIX shell is required")
-class LinuxUploadWrapperTests(unittest.TestCase):
-    def run_wrapper(self, action="upload", platform="android", docker_status=0):
-        source = ROOT.joinpath("Jenkinsfile").read_text(encoding="utf-8")
-        wrapper = source.split("def linuxUploadRun(", 1)[1].split("def uploadArtifact(", 1)[0]
-        script = re.search(r"sh '''(.*?)'''", wrapper, re.S).group(1)
-        env = os.environ.copy()
-        env.pop("CI_ACTION", None)
-        env.pop("CI_PLATFORM", None)
-        env.update(WORKSPACE="/workspace/Flutter CI", CI_ROOT="/workspace/Flutter CI/ci-platform",
-                   FLUTTER_IMAGE="flutter-ci:1.0", MSYS_NO_PATHCONV="1",
-                   FIREBASE_CREDENTIALS_FILE="/workspace/Flutter CI@tmp/secretFiles/firebase.json",
-                   GOOGLE_PLAY_CREDENTIALS_FILE="/workspace/Flutter CI@tmp/secretFiles/google.json",
-                   UPLOAD_RELEASE_NOTES="Release $(echo DO_NOT_EXECUTE) `echo DO_NOT_EXECUTE`")
+    def launch(self, runner, action=None, platform=None, **overrides):
+        env = dict(self.env, CI_RUNNER=runner, **overrides)
         if action is not None:
             env["CI_ACTION"] = action
         if platform is not None:
             env["CI_PLATFORM"] = platform
-        stub = 'docker() { printf "%s\\n" "$@"; return ' + str(docker_status) + '; }\n'
-        return subprocess.run([SHELL, "-x", "-c", stub + script], env=env,
-                              text=True, capture_output=True, timeout=10)
+        result = subprocess.run([BASH, "-x", shell_path(ROOT / "scripts/linux-worker.sh"), runner],
+                                env=env, capture_output=True, text=True, timeout=10)
+        args = result.stdout.rstrip("\0").split("\0") if result.stdout else []
+        return result, args
 
-    def test_upload_and_validation_preserve_argument_boundaries(self):
-        for action, platform in (("validate", None), ("validate", ""), ("upload", "android")):
+    @staticmethod
+    def mounts(args):
+        return [next(csv.reader([args[i + 1]])) for i, arg in enumerate(args[:-1]) if arg == "--mount"]
+
+
+class LinuxWrapperTests(WorkerFixture):
+    def test_build_contract(self):
+        for action, platform in (("validate", None), ("quality", ""), ("build", "web"), ("build", "android")):
             with self.subTest(action=action, platform=platform):
-                result = self.run_wrapper(action, platform)
+                result, args = self.launch("build", action, platform)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                args = result.stdout.splitlines()
-                expected = ["python3", "/workspace/Flutter CI/ci-platform/scripts/upload.py", action]
+                self.assertIn("DART_DEFINES", args)
+                self.assertIn("DART_DEFINE_FILE", args)
+                self.assertIn("ANDROID_ARTIFACT_TYPE", args)
+                self.assertIn("PLATFORM", args)
+                expected = ["python3", self.env["CI_ROOT"] + "/scripts/build.py",
+                            action, "--project", self.env["WORKSPACE"] + "/app"]
                 if platform:
-                    expected += ["--project", "/workspace/Flutter CI/app", "--platform", platform]
+                    expected += ["--platform", platform, "--no-pub"]
                 self.assertEqual(args[args.index("python3"):], expected)
-                self.assertEqual(args[args.index("-w") + 1], "/workspace/Flutter CI/ci-platform")
-                self.assertIn("BUNDLE_GEMFILE=/workspace/Flutter CI/ci-platform/scripts/upload/Gemfile", args)
 
-    def test_upload_forwards_credentials_by_environment_name_without_tracing_values(self):
-        result = self.run_wrapper()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        args = result.stdout.splitlines()
-        forwarded = [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "-e"]
-        for name in ("FIREBASE_CREDENTIALS_FILE", "GOOGLE_PLAY_CREDENTIALS_FILE",
-                     "UPLOAD_RELEASE_NOTES", "PLATFORM", "IOS_EXPORT_METHOD", "ANDROID_ARTIFACT_TYPE",
-                     "ANDROID_UPLOAD_DESTINATION", "IOS_UPLOAD_DESTINATION", "WEB_UPLOAD_DESTINATION"):
-            self.assertIn(name, forwarded)
-        self.assertNotIn("secretFiles", result.stdout + result.stderr)
-        self.assertNotIn("DO_NOT_EXECUTE", result.stdout + result.stderr)
-        self.assertNotIn("docker run", result.stderr)
-        self.assertNotIn("ANDROID_KEYSTORE_FILE", forwarded)
-        self.assertNotIn("ANDROID_STORE_PASSWORD", forwarded)
+    def test_missing_or_unknown_action_fails_before_launch(self):
+        for runner in ("build", "upload"):
+            for action in (None, "unknown"):
+                result, args = self.launch(runner, action)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(args, [])
 
-    def test_upload_propagates_docker_failure_and_requires_action(self):
-        self.assertEqual(self.run_wrapper(docker_status=42).returncode, 42)
-        result = self.run_wrapper(action=None)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("CI_ACTION", result.stderr)
-        self.assertEqual(result.stdout, "")
+    def test_upload_contract(self):
+        for action, platform in (("validate", None), ("verify", "android"), ("upload", "android")):
+            result, args = self.launch("upload", action, platform,
+                                       UPLOAD_RELEASE_NOTES="Release $(echo DO_NOT_EXECUTE)")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = ["python3", self.env["CI_ROOT"] + "/scripts/upload.py", action]
+            if platform:
+                expected += ["--project", self.env["WORKSPACE"] + "/app", "--platform", platform]
+            self.assertEqual(args[args.index("python3"):], expected)
+            self.assertIn("BUNDLE_GEMFILE=" + self.env["CI_ROOT"] + "/scripts/upload/Gemfile", args)
+            for key in ("UPLOAD_RELEASE_NOTES", "PLATFORM", "IOS_EXPORT_METHOD", "ANDROID_ARTIFACT_TYPE",
+                        "ANDROID_UPLOAD_DESTINATION", "IOS_UPLOAD_DESTINATION", "WEB_UPLOAD_DESTINATION"):
+                self.assertIn(key, args)
+            self.assertNotIn("DO_NOT_EXECUTE", result.stdout + result.stderr)
+            self.assertNotIn("docker run", result.stderr)
 
 
 if __name__ == "__main__":

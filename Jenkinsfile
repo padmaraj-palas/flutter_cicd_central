@@ -1,5 +1,38 @@
 // Central CI repository. The Flutter repository receives no CI files.
+// Persist the random allocator identity on this Jenkins run, not in a workspace.
+// The owner guard discards env values copied into a replay/restarted/new run.
+def ensureReservationIdentity() {
+    def started = "${currentBuild.startTimeInMillis}"
+    def number = "${currentBuild.number}"
+    def job = env.JOB_NAME ?: ''
+    if (!(started ==~ /[1-9][0-9]*/) || !(number ==~ /[1-9][0-9]*/) ||
+        !job.trim() || job != job.trim() || job.find(/[\r\n\x00-\x1f\x7f]/)) {
+        error('Missing Jenkins run metadata for reservation identity')
+    }
+    def owner = "${started}:${number}:${job}"
+    def uuidPattern = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/
+    if (env.CI_RESERVATION_OWNER == owner) {
+        if (!((env.CI_RESERVATION_TOKEN ?: '') ==~ uuidPattern)) {
+            error('Invalid persisted reservation identity; refusing to allocate another build number')
+        }
+        return env.CI_RESERVATION_TOKEN
+    }
+    def token = sh(returnStdout: true, script: '''
+        set -eu
+        python3 -c 'import uuid; print(uuid.uuid4())'
+    ''').trim()
+    if (!(token ==~ uuidPattern)) { error('Could not create a valid reservation identity') }
+    // EnvActionImpl saves each assignment on the run. Write token first so a
+    // crash before the owner write cannot validate a copied token for a new run.
+    env.CI_RESERVATION_TOKEN = token
+    env.CI_RESERVATION_OWNER = owner
+    return token
+}
+
 def checkoutSources() {
+    if (!env.CI_COUNTER_NODE || !env.NODE_NAME || env.NODE_NAME in ['built-in', 'master'] || env.NODE_NAME == env.CI_COUNTER_NODE) {
+        error('Application builds require an isolated agent distinct from the controller/counter node')
+    }
     dir('ci-platform') {
         deleteDir()
         def revision = checkout(changelog: false, poll: false, scm: scm)
@@ -20,69 +53,32 @@ def checkoutSources() {
         if (!(env.APP_COMMIT ==~ /[0-9a-fA-F]{40,64}/)) { error('Missing application commit') }
         sh 'test "$(git rev-parse HEAD)" = "$APP_COMMIT"'
     }
-}
-def linuxRun(String action, String platform = '') {
-    withEnv(["CI_ACTION=${action}", "CI_PLATFORM=${platform}"]) {
-        sh '''
-            set +x
-            set -eu
-            set -- "$CI_ACTION" --project "$WORKSPACE/app"
-            # Jenkins withEnv unsets variables assigned an empty value.
-            if [ -n "${CI_PLATFORM:-}" ]; then set -- "$@" --platform "$CI_PLATFORM"; fi
-            # Controller topology differs between hosts. A containerised Jenkins
-            # shares its volumes so the build container sees the same workspace;
-            # a controller running on the host bind-mounts the workspace instead,
-            # because -v resolves its source on the Docker host, not in a container.
-            ci_docker_run() {
-                if docker container inspect jenkins >/dev/null 2>&1; then
-                    docker run --rm --volumes-from jenkins "$@"
-                else
-                    # Secret files are siblings of WORKSPACE, not inside its bind mount.
-                    # Expose only this signing file for the credential-bound release step.
-                    ci_secret_file=
-                    if [ "$CI_ACTION" = build ] && [ "${CI_PLATFORM:-}" = android ] &&
-                       [ "${BUILD_MODE:-}" = release ] && [ "${ANDROID_RELEASE_SIGNING:-}" = jenkins ]; then
-                        ci_secret_file="${ANDROID_KEYSTORE_FILE:?Missing Jenkins Android keystore binding}"
-                    fi
-                    if [ -n "$ci_secret_file" ]; then
-                        case "$ci_secret_file" in
-                            /*) ;;
-                            *) echo 'ERROR: Credential binding must be an absolute file path.' >&2; return 1 ;;
-                        esac
-                        if [ ! -f "$ci_secret_file" ] || [ ! -r "$ci_secret_file" ]; then
-                            echo 'ERROR: Credential binding must reference a readable file.' >&2
-                            return 1
-                        fi
-                        # Docker --mount uses CSV. Quote fields for spaces, commas and quotes.
-                        ci_csv_path=$(printf '%s' "$ci_secret_file" | sed 's/"/""/g')
-                        ci_secret_mount=$(printf 'type=bind,"source=%s","target=%s",readonly' "$ci_csv_path" "$ci_csv_path")
-                        set -- --mount "$ci_secret_mount" "$@"
-                    fi
-                    docker run --rm -v "$WORKSPACE:$WORKSPACE" "$@"
-                fi
-            }
-            ci_docker_run \
-              -v flutter-pub-cache:/root/.pub-cache -v gradle-cache:/root/.gradle \
-              -v flutter-ndk-cache:/opt/android-sdk/ndk \
-              -e PYTHONDONTWRITEBYTECODE=1 -e ENVIRONMENT -e BUILD_MODE \
-              -e APP_NAME -e API_BASE_URL -e ANDROID_APPLICATION_ID -e IOS_BUNDLE_ID \
-              -e ANDROID_FLAVOR -e IOS_SCHEME -e ANDROID_RELEASE_SIGNING -e ANDROID_ARTIFACT_TYPE \
-              -e ANDROID_KEYSTORE_FILE -e ANDROID_STORE_PASSWORD -e ANDROID_KEY_ALIAS -e ANDROID_KEY_PASSWORD \
-              -w "$WORKSPACE" "$FLUTTER_IMAGE" \
-              python3 "$CI_ROOT/scripts/build.py" "$@"
-        '''
+    // Write the saved text verbatim; Jenkins environment expansion can alter literal dollar signs.
+    dir(pwd(tmp: true)) {
+        writeFile file: 'dart-defines.json', text: params.DART_DEFINES ?: '{}', encoding: 'UTF-8'
+        env.CI_DART_DEFINES_INPUT = "${pwd()}/dart-defines.json"
     }
 }
+def linuxWorker(String runner, String action, String platform = '') {
+    withEnv(["CI_RUNNER=${runner}", "CI_ACTION=${action}", "CI_PLATFORM=${platform}",
+             "CI_APP_BUILD_NUMBER=${env[platform.toUpperCase() + '_BUILD_NUMBER'] ?: ''}"]) {
+        sh 'bash "$CI_ROOT/scripts/linux-worker.sh" "$CI_RUNNER"'
+    }
+}
+
 def archiveOutput(String platform) {
-    def output = "app/build/ci/${params.ENVIRONMENT}/${params.BUILD_MODE}/${platform}"
-    def expected = "${params.ENVIRONMENT} ${params.BUILD_MODE} ${platform}"
-    if (!fileExists("${output}/SUCCESS") || readFile("${output}/SUCCESS").trim() != expected) {
-        error("Missing success marker for ${platform}")
-    }
+    def directory = params.FLUTTER_PROJECT_DIR ?: '.'
+    def project = directory == '.' ? 'app' : "app/${directory}"
+    def output = "${project}/build/ci/${params.BUILD_MODE}/${platform}"
     def artifact = platform == 'web' ? 'app.zip' :
         (platform == 'android' ? "app.${params.ANDROID_ARTIFACT_TYPE ?: (params.BUILD_MODE == 'debug' ? 'apk' : 'aab')}" :
         (params.BUILD_MODE == 'debug' ? 'app.zip' : 'app.ipa'))
-    archiveArtifacts artifacts: "${output}/${artifact}", fingerprint: true, allowEmptyArchive: false
+    withEnv(["CI_ARCHIVE_OUTPUT=${output}", "CI_ARCHIVE_ARTIFACT=${artifact}"]) {
+        sh 'python3 "$CI_ROOT/scripts/build_metadata.py" verify-archive --output "$CI_ARCHIVE_OUTPUT" --artifact "$CI_ARCHIVE_ARTIFACT"'
+    }
+    for (file in [artifact, 'BUILD.json']) {
+        archiveArtifacts artifacts: "${output}/${file}", fingerprint: true, followSymlinks: false, allowEmptyArchive: false
+    }
 }
 
 // Saved public job values only. Missing upload fields preserve older build-only jobs.
@@ -90,92 +86,89 @@ def uploadEnvironment() {
     def keys = ['ANDROID_UPLOAD_DESTINATION', 'IOS_UPLOAD_DESTINATION', 'WEB_UPLOAD_DESTINATION',
                 'FIREBASE_ANDROID_APP_ID', 'FIREBASE_IOS_APP_ID', 'FIREBASE_GROUPS',
                 'FIREBASE_CREDENTIALS_ID', 'GOOGLE_PLAY_CREDENTIALS_ID', 'APPSTORE_API_KEY_CREDENTIALS_ID',
-                'GOOGLE_PLAY_TRACK', 'GOOGLE_PLAY_RELEASE_STATUS', 'UPLOAD_RELEASE_NOTES', 'PLATFORM', 'ANDROID_ARTIFACT_TYPE']
+                'GOOGLE_PLAY_TRACK', 'GOOGLE_PLAY_RELEASE_STATUS', 'UPLOAD_RELEASE_NOTES', 'PLATFORM', 'ANDROID_ARTIFACT_TYPE',
+                'ACR_LOGIN_SERVER', 'ACR_CREDENTIALS_ID', 'WEB_IMAGE_REPOSITORY', 'WEB_IMAGE_TAG']
     return keys.collect { key -> "${key}=${params[key] ?: ''}" }
 }
 
-def linuxUploadRun(String action, String platform = '') {
-    withEnv(["CI_ACTION=${action}", "CI_PLATFORM=${platform}"]) {
-        sh '''
-            set +x
-            set -eu
-            set -- "$CI_ACTION"
-            if [ -n "${CI_PLATFORM:-}" ]; then
-                set -- "$@" --project "$WORKSPACE/app" --platform "$CI_PLATFORM"
-            fi
-            # Controller topology differs between hosts. A containerised Jenkins
-            # shares its volumes so the build container sees the same workspace;
-            # a controller running on the host bind-mounts the workspace instead,
-            # because -v resolves its source on the Docker host, not in a container.
-            ci_docker_run() {
-                if docker container inspect jenkins >/dev/null 2>&1; then
-                    docker run --rm --volumes-from jenkins "$@"
-                else
-                    # Upload credentials remain scoped to the selected provider and step.
-                    ci_secret_file=
-                    if [ "$CI_ACTION" = upload ]; then
-                        case "${ANDROID_UPLOAD_DESTINATION:-none}" in
-                            firebase) ci_secret_file="${FIREBASE_CREDENTIALS_FILE:?Missing Jenkins Firebase binding}" ;;
-                            google) ci_secret_file="${GOOGLE_PLAY_CREDENTIALS_FILE:?Missing Jenkins Google Play binding}" ;;
-                        esac
-                    fi
-                    if [ -n "$ci_secret_file" ]; then
-                        case "$ci_secret_file" in
-                            /*) ;;
-                            *) echo 'ERROR: Credential binding must be an absolute file path.' >&2; return 1 ;;
-                        esac
-                        if [ ! -f "$ci_secret_file" ] || [ ! -r "$ci_secret_file" ]; then
-                            echo 'ERROR: Credential binding must reference a readable file.' >&2
-                            return 1
-                        fi
-                        # Docker --mount uses CSV. Quote fields for spaces, commas and quotes.
-                        ci_csv_path=$(printf '%s' "$ci_secret_file" | sed 's/"/""/g')
-                        ci_secret_mount=$(printf 'type=bind,"source=%s","target=%s",readonly' "$ci_csv_path" "$ci_csv_path")
-                        set -- --mount "$ci_secret_mount" "$@"
-                    fi
-                    docker run --rm -v "$WORKSPACE:$WORKSPACE" "$@"
-                fi
+def uploadWebImage() {
+    if (!params.ACR_CREDENTIALS_ID) { error('Configure ACR_CREDENTIALS_ID') }
+    withEnv(uploadEnvironment() + ["CI_APP_REPOSITORY=${params.APP_REPOSITORY_URL}"]) {
+        withCredentials([usernamePassword(credentialsId: params.ACR_CREDENTIALS_ID,
+                          usernameVariable: 'ACR_USERNAME', passwordVariable: 'ACR_PASSWORD')]) {
+            sh '''
+                set +x
+                set -eu
+                python3 "$CI_ROOT/scripts/web_image.py" --project "$WORKSPACE/app"
+            '''
+        }
+    }
+    def directory = params.FLUTTER_PROJECT_DIR ?: '.'
+    def project = directory == '.' ? 'app' : "app/${directory}"
+    def receipt = "${project}/build/ci/${params.BUILD_MODE}/web/IMAGE.json"
+    if (!fileExists(receipt)) { error('Missing published Web image receipt') }
+    archiveArtifacts artifacts: receipt, fingerprint: true, followSymlinks: false, allowEmptyArchive: false
+
+}
+
+// The counter host performs only trusted state transitions. It is not held while
+// waiting for a publication lock or while a provider accepts an artifact.
+def publicationState(String action, String platform) {
+    if (!(action in ['begin', 'finish']) || !(platform in ['android', 'ios'])) {
+        error('Invalid native publication state transition')
+    }
+    if (!(env.CI_COMMIT ==~ /[0-9a-fA-F]{40,64}/)) { error('Missing pinned tooling revision for publication guard') }
+    node("${params.COUNTER_AGENT_LABEL ?: 'flutter-counter'}") {
+        if (!env.CI_COUNTER_NODE || env.NODE_NAME in ['built-in', 'master'] || env.NODE_NAME != env.CI_COUNTER_NODE) {
+            error('Publication state must use the same persistent counter node as reservation')
+        }
+        dir('ci-publication-tools') {
+            deleteDir()
+            checkout(changelog: false, poll: false, scm: scm)
+            sh 'git checkout --detach "$CI_COMMIT"'
+            withEnv(["CI_PUBLISH_PLATFORM=${platform}", "CI_PUBLISH_ACTION=${action}"]) {
+                sh '''
+                    set -eu
+                    python3 scripts/publication_guard.py
+                '''
             }
-            ci_docker_run \
-              -v flutter-upload-gems:/opt/upload-gems \
-              -e BUNDLE_FROZEN=true -e BUNDLE_PATH=/opt/upload-gems -e BUNDLE_GEMFILE="$CI_ROOT/scripts/upload/Gemfile" \
-              -e PYTHONDONTWRITEBYTECODE=1 -e ENVIRONMENT -e BUILD_MODE -e PLATFORM \
-              -e ANDROID_APPLICATION_ID -e IOS_BUNDLE_ID -e IOS_EXPORT_METHOD \
-              -e ANDROID_UPLOAD_DESTINATION -e IOS_UPLOAD_DESTINATION -e WEB_UPLOAD_DESTINATION \
-              -e ANDROID_ARTIFACT_TYPE -e FIREBASE_ANDROID_APP_ID -e FIREBASE_IOS_APP_ID -e FIREBASE_GROUPS \
-              -e FIREBASE_CREDENTIALS_ID -e GOOGLE_PLAY_CREDENTIALS_ID -e APPSTORE_API_KEY_CREDENTIALS_ID \
-              -e GOOGLE_PLAY_TRACK -e GOOGLE_PLAY_RELEASE_STATUS -e UPLOAD_RELEASE_NOTES \
-              -e FIREBASE_CREDENTIALS_FILE -e GOOGLE_PLAY_CREDENTIALS_FILE \
-              -w "$CI_ROOT" "$FLUTTER_IMAGE" \
-              python3 "$CI_ROOT/scripts/upload.py" "$@"
-        '''
+        }
+    }
+}
+
+def orderedNativeUpload(String platform, Closure upload) {
+    if (!(platform in ['android', 'ios'])) { error('Publication ordering supports Android and iOS only') }
+    def identity = params[platform == 'android' ? 'ANDROID_APPLICATION_ID' : 'IOS_BUNDLE_ID']
+    if (!identity || !(identity ==~ /[A-Za-z0-9][A-Za-z0-9_.-]*/)) { error('Missing native app identity for publication lock') }
+    // Intentionally independent of job, environment, and upload destination.
+    lock(resource: "flutter-publish-${platform}-${identity}") {
+        publicationState('begin', platform)
+        upload.call()
+        // Failed/interrupted uploads retain a durable pending state for manual
+        // reconciliation; never guess whether the remote service accepted them.
+        publicationState('finish', platform)
+    }
+}
+
+// Known local artifact/provenance failures must not create a pending publication.
+def verifyNativeUpload(String platform) {
+    withEnv(uploadEnvironment()) {
+        if (platform == 'android') { linuxWorker('upload', 'verify', 'android') }
+        else {
+            sh '''
+                set -eu
+                python3 "$CI_ROOT/scripts/upload.py" verify --project "$WORKSPACE/app" --platform ios
+            '''
+        }
     }
 }
 
 def uploadArtifact(String platform) {
     def destination = params["${platform.toUpperCase()}_UPLOAD_DESTINATION"] ?: 'none'
     if (destination == 'none') { return }
+    if (platform == 'web') { uploadWebImage(); return }
     // Install trusted central dependencies before binding publishing credentials.
-    if (platform == 'android') {
-        sh '''
-            set -eu
-            # Controller topology differs between hosts. A containerised Jenkins
-            # shares its volumes so the build container sees the same workspace;
-            # a controller running on the host bind-mounts the workspace instead,
-            # because -v resolves its source on the Docker host, not in a container.
-            ci_docker_run() {
-                if docker container inspect jenkins >/dev/null 2>&1; then
-                    docker run --rm --volumes-from jenkins "$@"
-                else
-                    docker run --rm -v "$WORKSPACE:$WORKSPACE" "$@"
-                fi
-            }
-            ci_docker_run \
-              -v flutter-upload-gems:/opt/upload-gems \
-              -e BUNDLE_FROZEN=true -e BUNDLE_PATH=/opt/upload-gems -e BUNDLE_GEMFILE="$CI_ROOT/scripts/upload/Gemfile" \
-              -w "$CI_ROOT/scripts/upload" "$FLUTTER_IMAGE" sh -c 'bundle check || bundle install'
-        '''
-    }
+    if (platform == 'android') { linuxWorker('upload', 'prepare') }
     if (platform == 'ios') {
         sh '''
             set -eu
@@ -191,18 +184,21 @@ def uploadArtifact(String platform) {
     def binding = destination == 'firebase' ? 'FIREBASE_CREDENTIALS_FILE' :
         (destination == 'google' ? 'GOOGLE_PLAY_CREDENTIALS_FILE' : 'APPSTORE_API_KEY_FILE')
     if (!params[credential]) { error("Configure ${credential}") }
-    withEnv(uploadEnvironment()) {
-        withCredentials([file(credentialsId: params[credential], variable: binding)]) {
-            if (platform == 'android') { linuxUploadRun('upload', 'android') }
-            else {
-                sh '''
-                    set +x
-                    set -eu
-                    export BUNDLE_GEMFILE="$CI_ROOT/scripts/upload/Gemfile"
-                    export BUNDLE_PATH="$CI_ROOT/.upload-gems"
-                    export BUNDLE_FROZEN=true
-                    python3 "$CI_ROOT/scripts/upload.py" upload --project "$WORKSPACE/app" --platform ios
-                '''
+    verifyNativeUpload(platform)
+    orderedNativeUpload(platform) {
+        withEnv(uploadEnvironment() + ['CI_PUBLICATION_ALLOWED=true']) {
+            withCredentials([file(credentialsId: params[credential], variable: binding)]) {
+                if (platform == 'android') { linuxWorker('upload', 'upload', 'android') }
+                else {
+                    sh '''
+                        set +x
+                        set -eu
+                        export BUNDLE_GEMFILE="$CI_ROOT/scripts/upload/Gemfile"
+                        export BUNDLE_PATH="$CI_ROOT/.upload-gems"
+                        export BUNDLE_FROZEN=true
+                        python3 "$CI_ROOT/scripts/upload.py" upload --project "$WORKSPACE/app" --platform ios
+                    '''
+                }
             }
         }
     }
@@ -218,14 +214,14 @@ pipeline {
     }
     // Define all public values in the job's Configure page.
     environment {
-        ENVIRONMENT = "${params.ENVIRONMENT}"
+        PLATFORM = "${params.PLATFORM}"
         BUILD_MODE = "${params.BUILD_MODE}"
         ANDROID_ARTIFACT_TYPE = "${params.ANDROID_ARTIFACT_TYPE ?: (params.BUILD_MODE == 'debug' ? 'apk' : 'aab')}"
-        APP_NAME = "${params.APP_NAME}"
-        API_BASE_URL = "${params.API_BASE_URL}"
-        ANDROID_APPLICATION_ID = "${params.ANDROID_APPLICATION_ID}"
-        IOS_BUNDLE_ID = "${params.IOS_BUNDLE_ID}"
-        FLUTTER_IMAGE = "${params.FLUTTER_IMAGE}"
+        FLUTTER_PROJECT_DIR = "${params.FLUTTER_PROJECT_DIR ?: '.'}"
+        DART_DEFINE_FILE = "${params.DART_DEFINE_FILE ?: ''}"
+        ANDROID_APPLICATION_ID = "${params.ANDROID_APPLICATION_ID ?: ''}"
+        IOS_BUNDLE_ID = "${params.IOS_BUNDLE_ID ?: ''}"
+        FLUTTER_IMAGE = "${params.FLUTTER_IMAGE ?: ''}"
         ANDROID_RELEASE_SIGNING = "${params.ANDROID_RELEASE_SIGNING ?: ''}"
         ANDROID_FLAVOR = "${params.ANDROID_FLAVOR ?: ''}"
         IOS_TEAM_ID = "${params.IOS_TEAM_ID ?: ''}"
@@ -241,7 +237,9 @@ pipeline {
         stage('Validate Job Settings') {
             steps {
                 script {
-                    if (!(params.ENVIRONMENT in ['testing', 'staging', 'production'])) { error('Configure ENVIRONMENT') }
+                    if (!params.containsKey('DART_DEFINES') && !params.containsKey('DART_DEFINE_FILE')) {
+                        error('Add a DART_DEFINES text parameter or a DART_DEFINE_FILE string parameter to the job. Use {} for no inline defines.')
+                    }
                     if (!(params.BUILD_MODE in ['debug', 'release'])) { error('Configure BUILD_MODE') }
                     if (!(params.PLATFORM in ['web', 'android', 'ios', 'all'])) { error('Configure PLATFORM') }
                     if (!(params.APP_BRANCH ==~ /[A-Za-z0-9_][A-Za-z0-9_.\/-]*/) ||
@@ -256,19 +254,74 @@ pipeline {
                         !(params.APP_REPOSITORY_URL ==~ /ssh:\/\/[A-Za-z0-9._-]+@[A-Za-z0-9.-]+(?::[0-9]+)?\/[A-Za-z0-9_.\/-]+/)) {
                         error('Configure a Git HTTPS/SSH URL without embedded secrets')
                     }
-                    for (key in ['APP_NAME', 'API_BASE_URL', 'ANDROID_APPLICATION_ID', 'IOS_BUNDLE_ID']) {
-                        if (!params[key]?.trim() || params[key] != params[key].trim()) { error("Configure ${key}") }
+                    def directory = params.FLUTTER_PROJECT_DIR ?: '.'
+                    if (directory != '.' && (!(directory ==~ /[A-Za-z0-9_. \/-]+/) ||
+                        directory != directory.trim() || directory.split('/', -1).any { it in ['', '.', '..'] })) {
+                        error('FLUTTER_PROJECT_DIR must be . or a repository-relative directory without traversal')
                     }
+                    def defineFile = params.DART_DEFINE_FILE ?: ''
+                    if (defineFile && (!(defineFile ==~ /[A-Za-z0-9_. \/-]+/) ||
+                        defineFile != defineFile.trim() || defineFile.split('/', -1).any { it in ['', '.', '..'] })) {
+                        error('DART_DEFINE_FILE must be a file path relative to the Flutter project')
+                    }
+                    if (params.PLATFORM in ['android', 'all'] && !params.ANDROID_APPLICATION_ID?.trim()) { error('Configure ANDROID_APPLICATION_ID') }
+                    if (params.PLATFORM in ['ios', 'all'] && !params.IOS_BUNDLE_ID?.trim()) { error('Configure IOS_BUNDLE_ID') }
                     for (key in ['APP_CREDENTIALS_ID', 'ANDROID_KEYSTORE_CREDENTIAL_ID', 'ANDROID_STORE_PASSWORD_CREDENTIAL_ID', 'ANDROID_KEY_ALIAS_CREDENTIAL_ID', 'ANDROID_KEY_PASSWORD_CREDENTIAL_ID', 'IOS_P12_CREDENTIAL_ID', 'IOS_PASSWORD_CREDENTIAL_ID', 'IOS_PROFILE_CREDENTIAL_ID']) {
                         if (!((params[key] ?: '') ==~ /[A-Za-z0-9_.-]*/)) { error("Invalid ${key}") }
                     }
-                    if (params.PLATFORM != 'ios' && !(params.LINUX_AGENT_LABEL ==~ /[A-Za-z0-9_.-]+/)) {
-                        error('Configure LINUX_AGENT_LABEL')
+                    def counterLabel = params.COUNTER_AGENT_LABEL ?: 'flutter-counter'
+                    def labels = [LINUX_AGENT_LABEL: params.LINUX_AGENT_LABEL ?: '',
+                                  MACOS_AGENT_LABEL: params.MACOS_AGENT_LABEL ?: '',
+                                  COUNTER_AGENT_LABEL: counterLabel]
+                    for (key in ['LINUX_AGENT_LABEL', 'MACOS_AGENT_LABEL', 'COUNTER_AGENT_LABEL']) {
+                        def value = labels[key]
+                        if (value in ['built-in', 'master'] || (value && !(value ==~ /[A-Za-z0-9][A-Za-z0-9_.-]{0,79}/))) {
+                            error("Configure ${key} with one literal agent label outside the controller")
+                        }
                     }
-                    if (params.PLATFORM in ['ios', 'all'] && !(params.MACOS_AGENT_LABEL ==~ /[A-Za-z0-9_.-]+/)) {
-                        error('Configure MACOS_AGENT_LABEL')
+                    if (params.PLATFORM != 'ios' && (!labels.LINUX_AGENT_LABEL || labels.LINUX_AGENT_LABEL == counterLabel)) {
+                        error('Configure LINUX_AGENT_LABEL with a worker separate from the counter agent')
                     }
-                    if (!(params.FLUTTER_IMAGE ==~ /[A-Za-z0-9][A-Za-z0-9_.:\/@-]*/)) { error('Configure FLUTTER_IMAGE') }
+                    if (params.PLATFORM in ['ios', 'all'] && (!labels.MACOS_AGENT_LABEL || labels.MACOS_AGENT_LABEL == counterLabel)) {
+                        error('Configure MACOS_AGENT_LABEL with a worker separate from the counter agent')
+                    }
+                    if ((params.FLUTTER_IMAGE || params.PLATFORM != 'ios') && !((params.FLUTTER_IMAGE ?: '') ==~ /[A-Za-z0-9][A-Za-z0-9_.:\/@-]*/)) {
+                        error('Configure FLUTTER_IMAGE')
+                    }
+                }
+            }
+        }
+        stage('Reserve Build Numbers') {
+            agent { label "${params.COUNTER_AGENT_LABEL ?: 'flutter-counter'}" }
+            steps {
+                script {
+                    if (!env.NODE_NAME || env.NODE_NAME in ['built-in', 'master']) {
+                        error('Reserve build numbers on a dedicated trusted counter agent')
+                    }
+                }
+                dir('ci-counter-tools') {
+                    deleteDir()
+                    script {
+                        def revision = checkout(changelog: false, poll: false, scm: scm)
+                        env.CI_COMMIT = revision.GIT_COMMIT
+                        env.CI_COUNTER_NODE = env.NODE_NAME
+                        def reservationToken = ensureReservationIdentity()
+                        withEnv(["CI_SELECTED_PLATFORM=${params.PLATFORM}",
+                                 "CI_RESERVATION_TOKEN=${reservationToken}",
+                                 "CI_APP_REPOSITORY=${params.APP_REPOSITORY_URL}"]) {
+                            def reservations = sh(returnStdout: true, script: '''
+                                set -eu
+                                python3 scripts/reserve_builds.py
+                            ''').trim()
+                            for (line in reservations.split('\n')) {
+                                def pair = line.split('=', 2)
+                                if (pair.size() != 2 || !(pair[0] in ['WEB_BUILD_NUMBER', 'ANDROID_BUILD_NUMBER', 'IOS_BUILD_NUMBER']) ||
+                                    !(pair[1] ==~ /[1-9][0-9]{0,9}/)) { error('Invalid build-number reservation') }
+                                env[pair[0]] = pair[1]
+                                echo "Reserved ${pair[0]}=${pair[1]}"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -279,14 +332,18 @@ pipeline {
                 stage('Checkout Linux') { steps { script { checkoutSources() } } }
                 stage('Validate App Configuration') {
                     steps { script {
-                        linuxRun('validate')
-                        withEnv(uploadEnvironment()) { linuxUploadRun('validate') }
+                        linuxWorker('build', 'validate')
+                        withEnv(uploadEnvironment()) { linuxWorker('upload', 'validate') }
                     } }
                 }
-                stage('Analyze and Test') { steps { script { linuxRun('quality') } } }
+                stage('Analyze and Test') { steps { script { linuxWorker('build', 'quality') } } }
                 stage('Web') {
                     when { expression { params.PLATFORM in ['web', 'all'] } }
-                    steps { script { linuxRun('build', 'web'); archiveOutput('web') } }
+                    steps { script { linuxWorker('build', 'build', 'web'); archiveOutput('web') } }
+                }
+                stage('Push Web Image') {
+                    when { expression { params.PLATFORM in ['web', 'all'] && (params.WEB_UPLOAD_DESTINATION ?: 'none') == 'acr' } }
+                    steps { script { uploadArtifact('web') } }
                 }
                 stage('Android') {
                     when { expression { params.PLATFORM in ['android', 'all'] } }
@@ -301,8 +358,8 @@ pipeline {
                                     string(credentialsId: params.ANDROID_STORE_PASSWORD_CREDENTIAL_ID, variable: 'ANDROID_STORE_PASSWORD'),
                                     string(credentialsId: params.ANDROID_KEY_ALIAS_CREDENTIAL_ID, variable: 'ANDROID_KEY_ALIAS'),
                                     string(credentialsId: params.ANDROID_KEY_PASSWORD_CREDENTIAL_ID, variable: 'ANDROID_KEY_PASSWORD')
-                                ]) { linuxRun('build', 'android') }
-                            } else { linuxRun('build', 'android') }
+                                ]) { linuxWorker('build', 'build', 'android') }
+                            } else { linuxWorker('build', 'build', 'android') }
                             archiveOutput('android')
                         }
                     }
@@ -327,9 +384,12 @@ pipeline {
                             }
                         }
                         sh '''
+                            set +x
                             set -eu
                             export BUNDLE_GEMFILE="$CI_ROOT/scripts/ios/Gemfile"
                             bundle check || bundle install
+                            DART_DEFINES=$(cat "$CI_DART_DEFINES_INPUT")
+                            export DART_DEFINES
                             python3 "$CI_ROOT/scripts/build.py" validate --project "$WORKSPACE/app"
                             python3 "$CI_ROOT/scripts/build.py" quality --project "$WORKSPACE/app"
                         '''
@@ -342,7 +402,10 @@ pipeline {
                                 set +x
                                 set -eu
                                 export BUNDLE_GEMFILE="$CI_ROOT/scripts/ios/Gemfile"
-                                python3 "$CI_ROOT/scripts/build.py" build --project "$WORKSPACE/app" --platform ios
+                                export CI_APP_BUILD_NUMBER="$IOS_BUILD_NUMBER"
+                                DART_DEFINES=$(cat "$CI_DART_DEFINES_INPUT")
+                                export DART_DEFINES
+                                python3 "$CI_ROOT/scripts/build.py" build --project "$WORKSPACE/app" --platform ios --no-pub
                             '''
                             if (params.BUILD_MODE == 'release' && params.IOS_RELEASE_SIGNING == 'jenkins') {
                                 for (key in ['IOS_P12_CREDENTIAL_ID', 'IOS_PASSWORD_CREDENTIAL_ID', 'IOS_PROFILE_CREDENTIAL_ID']) {
@@ -366,7 +429,7 @@ pipeline {
         }
     }
     post {
-        success { echo "Built app commit ${env.APP_COMMIT}: ${params.APP_NAME}, ${params.ENVIRONMENT}/${params.BUILD_MODE}/${params.PLATFORM}" }
+        success { echo "Built app commit ${env.APP_COMMIT}: ${params.BUILD_MODE}/${params.PLATFORM}" }
         failure { echo 'Central build failed; inspect the stage error.' }
     }
 }

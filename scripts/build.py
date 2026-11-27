@@ -1,46 +1,40 @@
 #!/usr/bin/env python3
 """Build a disposable Flutter checkout using public Jenkins parameters only."""
 import argparse
-import html
-import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 import zipfile
-from urllib.parse import urlsplit
 from upload_settings import android_artifact_type
+from android_signatures import verify_signature
+from build_metadata import build_number, app_version, write_metadata
+from project_layout import flutter_directory
+from dart_defines import define_arguments, resolve_define_file, validate_define_file, validate_defines
 
 CENTRAL = Path(__file__).resolve().parents[1]
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
-PUBLIC = ("ENVIRONMENT", "BUILD_MODE", "APP_NAME", "API_BASE_URL", "ANDROID_APPLICATION_ID", "IOS_BUNDLE_ID")
+PUBLIC = ("BUILD_MODE", "ANDROID_APPLICATION_ID", "IOS_BUNDLE_ID")
 
 
-def settings(environ=None):
+def settings(environ=None, platform=None):
     env = os.environ if environ is None else environ
+    selected = platform or env.get("PLATFORM", "all")
+    if selected not in ("android", "ios", "web", "all"):
+        raise ValueError("PLATFORM must be android, ios, web or all.")
     values = {key: env.get(key, "") for key in PUBLIC}
-    if values["ENVIRONMENT"] not in ("testing", "staging", "production"):
-        raise ValueError("ENVIRONMENT must be testing, staging or production.")
     if values["BUILD_MODE"] not in ("debug", "release"):
         raise ValueError("BUILD_MODE must be debug or release.")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}", values["APP_NAME"]):
-        raise ValueError("APP_NAME must be 1-80 letters/digits, spaces, dots, underscores or hyphens, starting with a letter/digit.")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", values["ANDROID_APPLICATION_ID"]):
-        raise ValueError("ANDROID_APPLICATION_ID must be a dotted Android application ID.")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", values["IOS_BUNDLE_ID"]):
-        raise ValueError("IOS_BUNDLE_ID must be a dotted Apple bundle ID.")
-    url = values["API_BASE_URL"]
-    try:
-        parsed = urlsplit(url)
-        _ = parsed.port
-    except ValueError as error:
-        raise ValueError("API_BASE_URL must be an absolute HTTP(S) URL.") from error
-    if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password
-            or any(c.isspace() or ord(c) < 32 for c in url) or any(c in url for c in "`$\\\"'<>")):
-        raise ValueError("API_BASE_URL must be an absolute public HTTP(S) URL without credentials or interpolation.")
+    if selected in ("android", "all") or values["ANDROID_APPLICATION_ID"]:
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", values["ANDROID_APPLICATION_ID"]):
+            raise ValueError("ANDROID_APPLICATION_ID must be a dotted Android application ID.")
+    if selected in ("ios", "all") or values["IOS_BUNDLE_ID"]:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", values["IOS_BUNDLE_ID"]):
+            raise ValueError("IOS_BUNDLE_ID must be a dotted Apple bundle ID.")
+    values["DART_DEFINES"] = validate_defines(env.get("DART_DEFINES", "{}"))
+    values["DART_DEFINE_FILE"] = validate_define_file(env.get("DART_DEFINE_FILE", ""))
     for key, default in (("ANDROID_FLAVOR", ""), ("IOS_SCHEME", "Runner")):
         value = env.get(key, default)
         if (not value and key == "IOS_SCHEME") or (value and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", value)):
@@ -57,9 +51,7 @@ def project_path(value):
     path = path.resolve()
     if path == CENTRAL or CENTRAL.is_relative_to(path) or path.is_relative_to(CENTRAL):
         raise ValueError("Flutter checkout must be separate from the central CI repository.")
-    if not (path / "pubspec.yaml").is_file():
-        raise ValueError("--project must contain pubspec.yaml.")
-    return path
+    return flutter_directory(path, os.environ.get("FLUTTER_PROJECT_DIR", "."))
 
 
 def inside(project, relative):
@@ -81,37 +73,22 @@ def clean(project, relative):
         shutil.rmtree(path)
 
 
-def quality(project):
+def quality(project, defines, define_file=""):
+    file_path = resolve_define_file(project, define_file)
     public_child = os.environ.copy()
+    public_child.pop("DART_DEFINES", None)
     for credential in ("IOS_P12_FILE", "IOS_P12_PASSWORD", "IOS_PROFILE_FILE", "ANDROID_KEYSTORE_FILE", "ANDROID_STORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"):
         public_child.pop(credential, None)
     run(["flutter", "pub", "get"], project, env=public_child)
     run(["dart", "format", "--output=none", "--set-exit-if-changed", "lib", *(["test"] if (project / "test").is_dir() else [])], project)
-    run(["flutter", "analyze", "--no-pub"], project)
+    run(["flutter", "analyze", "--no-pub"], project, env=public_child)
     if (project / "test").is_dir():
-        run(["flutter", "test", "--no-pub"], project)
+        run(["flutter", "test", "--no-pub", *define_arguments(defines, file_path)], project, env=public_child)
     else:
         print("No test/ directory; Flutter unit tests were not run.")
 
 
-def prepare_web(project, name):
-    index = inside(project, "web/index.html")
-    content = index.read_text(encoding="utf-8")
-    replacement = "<title>" + html.escape(name) + "</title>"
-    content, count = re.subn(r"<title\b[^>]*>.*?</title>", lambda _: replacement, content, flags=re.I | re.S)
-    if count != 1:
-        raise ValueError("Expected exactly one title in web/index.html.")
-    # Standard Flutter PWA metadata; avoid reconstructing arbitrary project HTML.
-    content = re.sub(r'(<meta\s+name=[\"\']apple-mobile-web-app-title[\"\']\s+content=)[\"\'][^\"\']*[\"\']',
-                     lambda m: m[1] + '"' + html.escape(name, quote=True) + '"', content, flags=re.I)
-    manifest = inside(project, "web/manifest.json")
-    data = json.loads(manifest.read_text(encoding="utf-8"))
-    data.update(name=name, short_name=name)
-    index.write_text(content, encoding="utf-8")
-    manifest.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-
-
-def prepare_android(project, name):
+def prepare_android(project):
     candidates = [inside(project, f"android/app/{file}") for file in ("build.gradle", "build.gradle.kts")]
     found = [p for p in candidates if p.is_file()]
     if len(found) != 1:
@@ -125,28 +102,6 @@ def prepare_android(project, name):
     if any(char in script for char in ('"', '$', '\n', '\r')):
         raise ValueError("Central repository path contains unsupported Gradle interpolation characters.")
     statement = f'apply(from = "{script}")' if gradle.suffix == ".kts" else f'apply from: "{script}"'
-    manifests = list(inside(project, "android/app/src").glob("*/AndroidManifest.xml"))
-    main = inside(project, "android/app/src/main/AndroidManifest.xml")
-    if main not in manifests:
-        raise ValueError("Missing standard Android main manifest.")
-    # Set main and every source-set overlay application label so a flavor cannot override it.
-    for path in manifests:
-        if not path.resolve().is_relative_to(project):
-            raise ValueError("Manifest symlink escapes checkout.")
-        document = ET.parse(path)
-        application = document.getroot().find("application")
-        if application is not None:
-            application.set(f"{{{ANDROID_NS}}}label", name)
-            for component in application:
-                if component.tag not in ("activity", "activity-alias"):
-                    continue
-                launcher = any(category.get(f"{{{ANDROID_NS}}}name") == "android.intent.category.LAUNCHER"
-                               for category in component.findall("intent-filter/category"))
-                if launcher and f"{{{ANDROID_NS}}}label" in component.attrib:
-                    component.set(f"{{{ANDROID_NS}}}label", name)
-            ET.register_namespace("android", ANDROID_NS)
-            ET.register_namespace("tools", "http://schemas.android.com/tools")
-            document.write(path, encoding="utf-8", xml_declaration=True)
     gradle.write_text(content + "\n" + marker + "\n" + statement + "\n", encoding="utf-8")
 
 
@@ -198,18 +153,29 @@ def bundle_element(node):
         namespace = attr.get(1, [b""])[0].decode()
         name = attr.get(2, [b""])[0].decode()
         value = attr.get(3, [b""])[0].decode()
-        # Compiled string can be retained when raw value is omitted by the resource compiler.
-        if not value and 6 in attr:
+        # Resources.proto: XmlAttribute.compiled_item=6, Item.prim=7;
+        # Primitive.int_decimal_value=6 and int_hexadecimal_value=7. Compiled
+        # values describe the packaged attribute, including when raw text exists.
+        if 6 in attr:
             item = proto_fields(attr[6][0])
             for string_field in (2, 3):
                 if string_field in item:
                     value = proto_fields(item[string_field][0]).get(1, [b""])[0].decode()
+            if 7 in item:
+                primitive = proto_fields(item[7][0])
+                numeric = [field for field in (6, 7) if field in primitive]
+                if len(numeric) == 1:
+                    number = primitive[numeric[0]][0]
+                    if not isinstance(number, int) or not 0 <= number <= 0xffffffff:
+                        raise ValueError("Invalid compiled Android integer attribute.")
+                    value = str(number)
         attributes[(namespace, name)] = value
     return element.get(3, [b""])[0].decode(), attributes, element.get(5, [])
 
 
 def verify_android(artifact, values, project):
-    package, label = values["ANDROID_APPLICATION_ID"], values["APP_NAME"]
+    package = values["ANDROID_APPLICATION_ID"]
+    expected_number, expected_version = build_number(), app_version(project)
     if artifact.suffix == ".apk":
         sdk = os.environ.get("ANDROID_SDK_ROOT") or os.environ.get("ANDROID_HOME")
         candidates = list(Path(sdk).glob("build-tools/*/aapt")) if sdk else []
@@ -218,12 +184,14 @@ def verify_android(artifact, values, project):
         aapt = max(candidates, key=lambda p: tuple(int(n) for n in re.findall(r"\d+", p.parent.name)))
         output = run([aapt, "dump", "badging", artifact], project, capture_output=True, text=True).stdout
         match_package = re.search(r"^package: name='([^']*)'", output, re.M)
-        match_label = re.search(r"^application-label:'([^']*)'", output, re.M)
-        if not match_package or not match_label or (match_package[1], match_label[1]) != (package, label):
-            raise ValueError("APK application ID/name does not match Jenkins parameters.")
-        launcher_labels = re.findall(r"^launchable-activity: name='[^']*' label='([^']*)'", output, re.M)
-        if any(value != label for value in launcher_labels):
-            raise ValueError("APK launcher name does not match Jenkins parameters.")
+        if not match_package or match_package[1] != package:
+            raise ValueError("APK application ID does not match Jenkins parameters.")
+        package_line = next((line for line in output.splitlines() if line.startswith("package: ")), "")
+        version_code = re.findall(r"(?:^| )versionCode='([^']*)'", package_line)
+        version_name = re.findall(r"(?:^| )versionName='([^']*)'", package_line)
+        if len(version_code) != 1 or len(version_name) != 1:
+            raise ValueError("APK must report exactly one versionCode and versionName.")
+        actual_number, actual_version = version_code[0], version_name[0]
     else:
         with zipfile.ZipFile(artifact) as archive:
             info = archive.getinfo("base/manifest/AndroidManifest.xml")
@@ -232,23 +200,16 @@ def verify_android(artifact, values, project):
             manifest = bundle_element(archive.read(info))
         if not manifest or manifest[0] != "manifest" or manifest[1].get(("", "package")) != package:
             raise ValueError("AAB application ID does not match Jenkins parameters.")
-        applications = [item for node in manifest[2] if (item := bundle_element(node)) and item[0] == "application"]
-        if len(applications) != 1 or applications[0][1].get((ANDROID_NS, "label")) != label:
-            raise ValueError("AAB application name does not match Jenkins parameters.")
-        for raw_component in applications[0][2]:
-            component = bundle_element(raw_component)
-            if not component or component[0] not in ("activity", "activity-alias"):
-                continue
-            launcher = False
-            for raw_intent in component[2]:
-                intent = bundle_element(raw_intent)
-                if intent and intent[0] == "intent-filter":
-                    for raw_category in intent[2]:
-                        category = bundle_element(raw_category)
-                        if category and category[0] == "category" and category[1].get((ANDROID_NS, "name")) == "android.intent.category.LAUNCHER":
-                            launcher = True
-            if launcher and component[1].get((ANDROID_NS, "label"), label) != label:
-                raise ValueError("AAB launcher name does not match Jenkins parameters.")
+        children = (bundle_element(node) for node in manifest[2])
+        if sum(1 for child in children if child and child[0] == "application") != 1:
+            raise ValueError("AAB manifest must contain exactly one application.")
+        actual_number = manifest[1].get((ANDROID_NS, "versionCode"), "")
+        actual_version = manifest[1].get((ANDROID_NS, "versionName"), "")
+        if manifest[1].get((ANDROID_NS, "versionCodeMajor"), "0") not in ("", "0"):
+            raise ValueError("Android versionCodeMajor is not supported by the central build counter.")
+    if actual_number != expected_number or actual_version != expected_version:
+        raise ValueError("Built Android versionCode/versionName does not match the reserved number and source app version.")
+    return dict(app_version=actual_version, build_number=actual_number, application_id=package)
 
 
 def validate_android_signing(values, environ=None):
@@ -267,43 +228,47 @@ def validate_android_signing(values, environ=None):
             raise ValueError("Android signing keystore binding must reference an existing absolute file.")
 
 
-def build(project, platform, values):
+def build(project, platform, values, *, no_pub=False):
+    file_path = resolve_define_file(project, values.get("DART_DEFINE_FILE", ""))
+    number = build_number()
+    app_version(project)
     if platform == "android":
         validate_android_signing(values)
-    relative = f"build/ci/{values['ENVIRONMENT']}/{values['BUILD_MODE']}/{platform}"
+    relative = f"build/ci/{values['BUILD_MODE']}/{platform}"
     clean(project, relative)
     output = inside(project, relative)
     output.mkdir(parents=True)
     public_child = os.environ.copy()
+    public_child.pop("DART_DEFINES", None)
     for credential in ("IOS_P12_FILE", "IOS_P12_PASSWORD", "IOS_PROFILE_FILE", "ANDROID_KEYSTORE_FILE", "ANDROID_STORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"):
         public_child.pop(credential, None)
-    run(["flutter", "pub", "get"], project, env=public_child)
+    if not no_pub:
+        run(["flutter", "pub", "get"], project, env=public_child)
     if platform == "ios":
         run([sys.executable, CENTRAL / "scripts/build-ios.py", "--project", project], project)
         expected = output / ("app.zip" if values["BUILD_MODE"] == "debug" else "app.ipa")
         if not expected.is_file() or not expected.stat().st_size or not (output / "SUCCESS").is_file():
             raise ValueError("iOS runner did not produce a verified artifact.")
         return
-    defines = [f"--dart-define={key}={values[key]}" for key in ("ENVIRONMENT", "APP_NAME", "API_BASE_URL")]
+    build_args = [f"--build-number={number}", *define_arguments(values["DART_DEFINES"], file_path)]
+    verified = None
     if platform == "web":
-        prepare_web(project, values["APP_NAME"])
         clean(project, "build/web")
-        run(["flutter", "build", "web", f"--{values['BUILD_MODE']}", "--no-pub", *defines], project)
+        run(["flutter", "build", "web", f"--{values['BUILD_MODE']}", "--no-pub", *build_args], project, env=public_child)
         source = inside(project, "build/web")
         if not (source / "main.dart.js").is_file() or not (source / "index.html").is_file():
             raise ValueError("Flutter did not produce a complete web artifact.")
-        manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("name") != values["APP_NAME"] or manifest.get("short_name") != values["APP_NAME"]:
-            raise ValueError("Built web application name differs from Jenkins parameters.")
         shutil.make_archive(str(output / "app"), "zip", source)
     else:
-        prepare_android(project, values["APP_NAME"])
+        prepare_android(project)
         clean(project, "build/app/outputs")
         mode = values["BUILD_MODE"]
         artifact_type = android_artifact_type(values)
         target = "apk" if artifact_type == "apk" else "appbundle"
         flavor = ["--flavor", values["ANDROID_FLAVOR"]] if values["ANDROID_FLAVOR"] else []
-        run(["flutter", "build", target, f"--{mode}", "--no-pub", *flavor, *defines], project)
+        android_child = os.environ.copy()
+        android_child.pop("DART_DEFINES", None)
+        run(["flutter", "build", target, f"--{mode}", "--no-pub", *flavor, *build_args], project, env=android_child)
         pattern = "build/app/outputs/flutter-apk/*.apk" if artifact_type == "apk" else "build/app/outputs/bundle/**/*.aab"
         candidates = list(project.glob(pattern))
         if len(candidates) != 1 or not candidates[0].stat().st_size:
@@ -311,9 +276,12 @@ def build(project, platform, values):
         artifact = candidates[0]
         if not artifact.resolve().is_relative_to(project):
             raise ValueError("Android artifact escapes disposable checkout.")
-        verify_android(artifact, values, project)
+        verified = verify_android(artifact, values, project)
+        verified["signature"] = verify_signature(artifact, values, project, run)
         shutil.copy2(artifact, output / f"app.{artifact_type}")
-    (output / "SUCCESS").write_text(f"{values['ENVIRONMENT']} {values['BUILD_MODE']} {platform}\n", encoding="utf-8")
+    packaged = output / ("app.zip" if platform == "web" else f"app.{artifact_type}")
+    write_metadata(output, project, platform, verified=verified, artifact=packaged)
+    (output / "SUCCESS").write_text(f"{values['BUILD_MODE']} {platform}\n", encoding="utf-8")
 
 
 def main(argv=None):
@@ -321,23 +289,32 @@ def main(argv=None):
     parser.add_argument("action", choices=("validate", "quality", "build"))
     parser.add_argument("--project")
     parser.add_argument("--platform", choices=("web", "android", "ios"))
+    parser.add_argument("--no-pub", action="store_true",
+                        help="Build using dependencies already prepared in this checkout.")
     args = parser.parse_args(argv)
-    values = settings()
+    if args.no_pub and args.action != "build":
+        parser.error("--no-pub applies only to build")
+    values = settings(platform=args.platform)
     if args.action == "validate":
+        if args.project:
+            resolve_define_file(project_path(args.project), values["DART_DEFINE_FILE"])
         print("Central build parameters are valid.")
         return
     if not args.project or (args.action == "build" and not args.platform):
         parser.error("--project is required, and build also requires --platform")
     project = project_path(args.project)
     if args.action == "quality":
-        quality(project)
+        quality(project, values["DART_DEFINES"], values["DART_DEFINE_FILE"])
     else:
-        build(project, args.platform, values)
+        build(project, args.platform, values, no_pub=args.no_pub)
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile, KeyError, subprocess.CalledProcessError) as error:
+    except subprocess.CalledProcessError as error:
+        print(f"ERROR: Build tool exited with status {error.returncode}.", file=sys.stderr)
+        sys.exit(1)
+    except (ValueError, OSError, zipfile.BadZipFile, KeyError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)

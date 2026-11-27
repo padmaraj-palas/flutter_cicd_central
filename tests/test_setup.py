@@ -32,12 +32,26 @@ class FakeClient:
 class SetupTests(unittest.TestCase):
     def setUp(self):
         self.data = json.loads((REPO / "automation/answers.example.json").read_text(encoding="utf-8-sig"))
-        self.data["confirmed"] = True
+        self.data.update(confirmed=True, project_id="fixture", job_name="Fixture Build")
+        self.data["ci"].update(repository_url="https://example.invalid/tooling.git", ref="refs/tags/fixture")
+        self.data["parameters"].update(APP_REPOSITORY_URL="https://example.invalid/source.git",
+                                       APP_BRANCH="feature/first", ANDROID_APPLICATION_ID="org.example.fixture",
+                                       IOS_BUNDLE_ID="org.example.fixture")
+
+    def test_template_leaves_repository_and_app_identity_for_each_job(self):
+        template = json.loads((REPO / "automation/answers.example.json").read_text(encoding="utf-8-sig"))
+        self.assertFalse(template["confirmed"])
+        for key in ("project_id", "job_name"):
+            self.assertEqual(template[key], "")
+        for key in ("repository_url", "ref"):
+            self.assertEqual(template["ci"][key], "")
+        for key in ("APP_REPOSITORY_URL", "APP_BRANCH", "ANDROID_APPLICATION_ID", "IOS_BUNDLE_ID"):
+            self.assertEqual(template["parameters"][key], "")
 
     def test_job_separates_central_scm_from_application_and_persists_one_choice(self):
         root = ET.fromstring(setup.job_xml(self.data))
         self.assertEqual(root.findtext(".//hudson.plugins.git.UserRemoteConfig/url"), self.data["ci"]["repository_url"])
-        self.assertEqual(root.findtext(".//hudson.plugins.git.BranchSpec/name"), "refs/tags/your-reviewed-fixed-release")
+        self.assertEqual(root.findtext(".//hudson.plugins.git.BranchSpec/name"), self.data["ci"]["ref"])
         self.assertEqual(root.findtext("definition/scriptPath"), "Jenkinsfile")
         definitions = root.find("properties/hudson.model.ParametersDefinitionProperty/parameterDefinitions")
         params = {node.findtext("name"): node for node in definitions}
@@ -49,6 +63,63 @@ class SetupTests(unittest.TestCase):
                              [self.data["parameters"][name]])
         self.assertEqual(root.findtext(".//hudson.triggers.SCMTrigger/spec"), "H/5 * * * *")
         self.assertNotIn("environment_file", ET.tostring(root, encoding="unicode"))
+
+    def test_build_workers_are_separate_from_the_counter_host(self):
+        self.assertEqual(self.data["parameters"]["LINUX_AGENT_LABEL"], "flutter-linux")
+        self.assertEqual(self.data["parameters"]["COUNTER_AGENT_LABEL"], "flutter-counter")
+        self.assertEqual(len(setup.PARAMETERS), 47)
+        for platform in ("android", "web", "all"):
+            for label in ("built-in", "master", "counter-host"):
+                changed = copy.deepcopy(self.data)
+                changed["parameters"].update(PLATFORM=platform,
+                    COUNTER_AGENT_LABEL="counter-host", LINUX_AGENT_LABEL=label)
+                with self.subTest(platform=platform, linux_label=label), self.assertRaisesRegex(ValueError, "LINUX_AGENT_LABEL"):
+                    setup.validate(changed)
+        for platform in ("ios", "all"):
+            for label in ("built-in", "master", "counter-host"):
+                changed = copy.deepcopy(self.data)
+                changed["parameters"].update(PLATFORM=platform,
+                    COUNTER_AGENT_LABEL="counter-host", MACOS_AGENT_LABEL=label)
+                with self.subTest(platform=platform, macos_label=label), self.assertRaisesRegex(ValueError, "MACOS_AGENT_LABEL"):
+                    setup.validate(changed)
+        for platform in ("android", "web", "ios", "all"):
+            changed = copy.deepcopy(self.data)
+            changed["parameters"]["PLATFORM"] = platform
+            del changed["parameters"]["COUNTER_AGENT_LABEL"]
+            setup.validate(changed)
+            self.assertEqual(changed["parameters"]["COUNTER_AGENT_LABEL"], "flutter-counter")
+        for label in ("built-in", "master"):
+            changed = copy.deepcopy(self.data)
+            changed["parameters"]["COUNTER_AGENT_LABEL"] = label
+            with self.assertRaisesRegex(ValueError, "migrate the existing counter database"):
+                setup.validate(changed)
+
+    def test_only_selected_platform_ids_and_build_agents_are_required(self):
+        required_by_platform = {
+            "android": {"ANDROID_APPLICATION_ID", "LINUX_AGENT_LABEL", "FLUTTER_IMAGE"},
+            "ios": {"IOS_BUNDLE_ID", "MACOS_AGENT_LABEL"},
+            "web": {"LINUX_AGENT_LABEL", "FLUTTER_IMAGE"},
+        }
+        all_fields = set.union(*required_by_platform.values())
+        for platform, required in {**required_by_platform, "all": all_fields}.items():
+            for omit in (True, False):
+                changed = copy.deepcopy(self.data)
+                params = changed["parameters"]
+                params["PLATFORM"] = platform
+                for field in all_fields - required:
+                    if omit:
+                        del params[field]
+                    else:
+                        params[field] = ""
+                root = ET.fromstring(setup.job_xml(changed))
+                for field in all_fields - required:
+                    parameter = root.find(f".//hudson.model.StringParameterDefinition[name='{field}']")
+                    self.assertEqual(parameter.findtext("defaultValue"), "")
+                for field in required:
+                    invalid = copy.deepcopy(changed)
+                    invalid["parameters"].pop(field)
+                    with self.subTest(platform=platform, field=field), self.assertRaisesRegex(ValueError, field):
+                        setup.validate(invalid)
 
     def test_android_artifact_parameter_and_legacy_defaults(self):
         for mode, default in (("debug", "apk"), ("release", "aab")):
@@ -80,31 +151,30 @@ class SetupTests(unittest.TestCase):
 
     def test_copied_job_can_select_independent_branch_and_identity(self):
         other = copy.deepcopy(self.data)
-        other["job_name"] = "YourApp-Production-All"
-        other["parameters"].update(ENVIRONMENT="production", PLATFORM="all", APP_BRANCH="main",
-                                   APP_NAME="Your App", ANDROID_APPLICATION_ID="com.example.yourapp",
-                                   IOS_BUNDLE_ID="com.example.yourapp")
+        other["job_name"] = "Second Fixture Build"
+        other["parameters"].update(DART_DEFINES={"display": "Second Fixture"}, PLATFORM="all", APP_BRANCH="main",
+                                   ANDROID_APPLICATION_ID="org.example.second",
+                                   IOS_BUNDLE_ID="org.example.second")
         one = ET.fromstring(setup.job_xml(self.data))
         two = ET.fromstring(setup.job_xml(other))
         self.assertEqual(one.findtext(".//hudson.plugins.git.UserRemoteConfig/url"),
                          two.findtext(".//hudson.plugins.git.UserRemoteConfig/url"))
         values = {p.findtext("name"): p.findtext("defaultValue") or p.findtext("choices/a/string")
                   for p in two.find("properties/hudson.model.ParametersDefinitionProperty/parameterDefinitions")}
-        self.assertEqual(values["ENVIRONMENT"], "production")
         self.assertEqual(values["APP_BRANCH"], "main")
-        self.assertEqual(values["APP_NAME"], "Your App")
+        self.assertEqual(json.loads(values["DART_DEFINES"]), {"display": "Second Fixture"})
 
     def test_spaced_job_name_is_preserved_and_encoded_for_create_update_build_and_status(self):
-        self.data["job_name"] = "Android Staging Release"
+        self.data["job_name"] = "Job With Spaces"
         setup.validate(self.data)
-        encoded = "Android%20Staging%20Release"
+        encoded = "Job%20With%20Spaces"
         path = "job/" + encoded + "/"
         xml = setup.job_xml(self.data)
         self.assertEqual(ET.fromstring(xml).findtext("description"), setup.ownership(self.data))
         with tempfile.TemporaryDirectory() as directory:
             client = FakeClient()
             result = setup.ensure_job(client, self.data, directory)
-            self.assertEqual(result, {"action": "created", "job_name": "Android Staging Release"})
+            self.assertEqual(result, {"action": "created", "job_name": "Job With Spaces"})
             self.assertEqual([(r[0], r[1]) for r in client.requests],
                              [("GET", path + "config.xml"), ("POST", "createItem?name=" + encoded)])
             self.assertEqual(client.requests[-1][2], xml)
@@ -112,7 +182,7 @@ class SetupTests(unittest.TestCase):
             result = setup.ensure_job(client, self.data, directory)
             self.assertEqual(result["action"], "updated")
             self.assertEqual(Path(result["backup"]).read_bytes(), xml)
-            self.assertTrue(Path(result["backup"]).name.startswith("Android Staging Release-before-"))
+            self.assertTrue(Path(result["backup"]).name.startswith("Job With Spaces-before-"))
             self.assertEqual([(r[0], r[1]) for r in client.requests],
                              [("GET", path + "config.xml"), ("POST", path + "config.xml")])
         client = FakeClient(xml)
@@ -120,7 +190,7 @@ class SetupTests(unittest.TestCase):
         self.assertEqual([(r[0], r[1]) for r in client.requests],
                          [("GET", path + "config.xml"), ("POST", path + "buildWithParameters")])
         self.assertEqual(client.requests[-1][2], b"")
-        client = FakeClient(b'{"name":"Android Staging Release"}')
+        client = FakeClient(b'{"name":"Job With Spaces"}')
         self.assertEqual(setup.status_job(client, self.data)["name"], self.data["job_name"])
         self.assertTrue(client.requests[-1][1].startswith(path + "api/json?"))
         setup.status_job(client, self.data, build_number=7)
@@ -138,7 +208,7 @@ class SetupTests(unittest.TestCase):
                 self.assertEqual([(r[0], r[1]) for r in client.requests], [("GET", path + "config.xml")])
 
     def test_job_names_reject_unsafe_paths_controls_and_surrounding_spaces(self):
-        for name in ("", " Android Staging Release", "Android Staging Release ", "../job", ".", "..",
+        for name in ("", " Job With Spaces", "Job With Spaces ", "../job", ".", "..",
                      "folder/job", "folder\\job", "Android%2FRelease", "Android?build=1", "Android#release",
                      "Android\nRelease", "Android\rRelease", "Android\tRelease", "Android\x00Release",
                      "Android\x7fRelease", "Android\u00a0Release", "1Android", "A" * 81):
@@ -147,23 +217,55 @@ class SetupTests(unittest.TestCase):
                 changed["job_name"] = name
                 with self.assertRaises(ValueError):
                     setup.validate(changed)
-        for name in ("A", "A" * 80, "Android  Staging_Release-1.0"):
+        for name in ("A", "A" * 80, "Job  With_Spaces-1.0"):
             changed = copy.deepcopy(self.data)
             changed["job_name"] = name
             setup.validate(changed)
 
     def test_project_id_still_disallows_spaces(self):
-        for name in ("Android Staging Release", "project ", " project", "folder/project", "A" * 81):
+        for name in ("Job With Spaces", "project ", " project", "folder/project", "A" * 81):
             with self.subTest(name=name):
                 changed = copy.deepcopy(self.data)
                 changed["project_id"] = name
                 with self.assertRaises(ValueError):
                     setup.validate(changed)
-        self.data["project_id"] = "Android-Staging_Release.1"
+        self.data["project_id"] = "Job-With_Spaces.1"
         setup.validate(self.data)
 
+    def test_web_acr_job_settings(self):
+        changed = copy.deepcopy(self.data)
+        changed["parameters"].update(PLATFORM="web", WEB_UPLOAD_DESTINATION="acr",
+            ACR_LOGIN_SERVER="example.azurecr.io", ACR_CREDENTIALS_ID="acr-push",
+            WEB_IMAGE_REPOSITORY="team/web", WEB_IMAGE_TAG="")
+        setup.validate(changed)
+        self.assertIn(b"acr-push", setup.job_xml(changed))
+        for key, value in (("ACR_LOGIN_SERVER", "https://example.azurecr.io"),
+                           ("ACR_LOGIN_SERVER", ""), ("ACR_CREDENTIALS_ID", ""),
+                           ("WEB_IMAGE_REPOSITORY", "Bad/Name"), ("WEB_IMAGE_REPOSITORY", ""),
+                           ("WEB_IMAGE_TAG", "bad:tag"), ("WEB_IMAGE_TAG", "x" * 41)):
+            invalid = copy.deepcopy(changed)
+            invalid["parameters"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                setup.validate(invalid)
+
+    def test_flutter_project_directory(self):
+        for value in ("", ".", "apps/mobile", "apps/My App"):
+            changed = copy.deepcopy(self.data)
+            changed["parameters"]["FLUTTER_PROJECT_DIR"] = value
+            setup.validate(changed)
+            self.assertIn(b"FLUTTER_PROJECT_DIR", setup.job_xml(changed))
+        for value in ("/tmp/app", "../app", "apps/../app", "apps//app", "./app", "app/", " app", "app$VALUE"):
+            changed = copy.deepcopy(self.data)
+            changed["parameters"]["FLUTTER_PROJECT_DIR"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                setup.validate(changed)
+        changed = copy.deepcopy(self.data)
+        del changed["parameters"]["FLUTTER_PROJECT_DIR"]
+        setup.validate(changed)
+        self.assertEqual(changed["parameters"]["FLUTTER_PROJECT_DIR"], "")
+
     def test_no_implicit_settings_and_no_secret_fields(self):
-        for key in set(setup.PARAMETERS) - set(setup.upload_settings.DEFAULTS) - {"ANDROID_ARTIFACT_TYPE"}:
+        for key in set(setup.PARAMETERS) - set(setup.upload_settings.DEFAULTS) - {"ANDROID_ARTIFACT_TYPE", "FLUTTER_PROJECT_DIR", "COUNTER_AGENT_LABEL", "DART_DEFINES", "DART_DEFINE_FILE", "IOS_BUNDLE_ID", "MACOS_AGENT_LABEL"}:
             with self.subTest(missing=key):
                 changed = copy.deepcopy(self.data)
                 del changed["parameters"][key]
@@ -243,7 +345,7 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup.validate(self.data)
         p.update(BUILD_MODE="release", IOS_TEAM_ID="A1B2C3D4E5",
-                 IOS_PROFILE_NAME="Your App Store Profile")
+                 IOS_PROFILE_NAME="Fixture Store Profile")
         with self.assertRaises(ValueError):
             setup.validate(self.data)
         p.update(IOS_EXPORT_METHOD="app-store-connect")
@@ -253,13 +355,12 @@ class SetupTests(unittest.TestCase):
         for key, value in (
             ("APP_BRANCH", "*/staging"), ("APP_BRANCH", "refs/tags/v1"),
             ("APP_BRANCH", "../other"), ("APP_BRANCH", "a/.bad/b"),
-            ("APP_REPOSITORY_URL", "https://user:secret@example.com/app.git"),
-            ("APP_REPOSITORY_URL", "https://example.com/app.git?token=secret"),
+            ("APP_REPOSITORY_URL", "https://user:secret@example.invalid/app.git"),
+            ("APP_REPOSITORY_URL", "https://example.invalid/app.git?token=secret"),
             ("APP_REPOSITORY_URL", "file:///tmp/app"),
-            ("APP_REPOSITORY_URL", "ssh://example.com/app.git"),
-            ("APP_REPOSITORY_URL", "https://example.com/my%20app.git"),
-            ("APP_NAME", "name\nINJECTED=value"), ("FLUTTER_IMAGE", "flutter --privileged"),
-            ("API_BASE_URL", "https://secret@example.com"),
+            ("APP_REPOSITORY_URL", "ssh://example.invalid/app.git"),
+            ("APP_REPOSITORY_URL", "https://example.invalid/my%20app.git"),
+            ("FLUTTER_IMAGE", "flutter --privileged"),
         ):
             with self.subTest(key=key, value=value):
                 changed = copy.deepcopy(self.data)
@@ -272,20 +373,52 @@ class SetupTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 setup.validate(changed)
 
-    def test_app_name_length_and_api_url_match_runtime_constraints(self):
-        changed = copy.deepcopy(self.data)
-        changed["parameters"]["APP_NAME"] = "A" * 80
-        changed["parameters"]["API_BASE_URL"] = "https://api.example.com:8443/v1"
-        setup.validate(changed)
-        changed["parameters"]["APP_NAME"] = "A" * 81
-        with self.assertRaises(ValueError):
-            setup.validate(changed)
-        for suffix in (":invalid/v1", ":65536/v1", "/v1$VALUE", "/v1" + chr(96),
-                       "/v1\\\\unsafe", '/v1"quoted', "/v1'quoted", "/v1<unsafe", "/v1>unsafe"):
-            changed = copy.deepcopy(self.data)
-            changed["parameters"]["API_BASE_URL"] = "https://api.example.com" + suffix
-            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
-                setup.validate(changed)
+    def test_defines_object_and_json_text_render_as_a_text_parameter(self):
+        pairs = {"banner": "  Special $PATH = & < > å  ", "optional": ""}
+        for value in (pairs, json.dumps(pairs, indent=2)):
+            self.data["parameters"]["DART_DEFINES"] = value
+            root = ET.fromstring(setup.job_xml(self.data))
+            text = root.find(".//hudson.model.TextParameterDefinition")
+            self.assertEqual(text.findtext("name"), "DART_DEFINES")
+            self.assertEqual(json.loads(text.findtext("defaultValue")), pairs)
+
+    def test_empty_or_omitted_defines_render_an_empty_object(self):
+        for value in ({}, "", None):
+            if value is None:
+                self.data["parameters"].pop("DART_DEFINES")
+            else:
+                self.data["parameters"]["DART_DEFINES"] = value
+            xml = ET.fromstring(setup.job_xml(self.data))
+            self.assertEqual(xml.findtext(".//hudson.model.TextParameterDefinition/defaultValue"), "{}")
+
+    def test_invalid_inline_defines_rejected(self):
+        for value in ('{"one":"a","one":"b"}', {"nested": {"item": "value"}}, {"flag": True}, []):
+            self.data["parameters"]["DART_DEFINES"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                setup.validate(self.data)
+
+    def test_defines_and_file_render_independently(self):
+        pairs = {"message": "run $HOME"}
+        for file in ("config with spaces/app.env", "", None):
+            for defines in (pairs, None):
+                data = copy.deepcopy(self.data)
+                for name, value in (("DART_DEFINE_FILE", file), ("DART_DEFINES", defines)):
+                    if value is None:
+                        del data["parameters"][name]
+                    else:
+                        data["parameters"][name] = value
+                root = ET.fromstring(setup.job_xml(data))
+                path = root.find(".//hudson.model.StringParameterDefinition[name='DART_DEFINE_FILE']")
+                inline = root.find(".//hudson.model.TextParameterDefinition[name='DART_DEFINES']")
+                with self.subTest(file=file, defines=defines):
+                    self.assertEqual(path.findtext("defaultValue"), file or "")
+                    self.assertEqual(json.loads(inline.findtext("defaultValue")), defines or {})
+
+    def test_define_file_must_be_relative_to_flutter_project(self):
+        for value in ("../public.env", "/tmp/public.env", "config/$BUILD_NUMBER.env", None):
+            self.data["parameters"]["DART_DEFINE_FILE"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "DART_DEFINE_FILE"):
+                setup.validate(self.data)
 
     def test_explicit_polling_or_disabled_and_invalid_cron(self):
         for schedule in ("", "H/2 * * * *", "H(0-29)/5 * * * *", "@daily", "0 9 * * 1-5"):
@@ -316,7 +449,7 @@ class SetupTests(unittest.TestCase):
         p.update(PLATFORM="ios", BUILD_MODE="release")
         with self.assertRaises(ValueError):
             setup.validate(self.data)
-        p.update(IOS_TEAM_ID="A1B2C3D4E5", IOS_PROFILE_NAME="Your App Staging Profile")
+        p.update(IOS_TEAM_ID="A1B2C3D4E5", IOS_PROFILE_NAME="Fixture Test Profile")
         setup.validate(self.data)
         p["IOS_RELEASE_SIGNING"] = "jenkins"
         with self.assertRaises(ValueError):
@@ -347,7 +480,7 @@ class SetupTests(unittest.TestCase):
 
     def test_build_uses_current_saved_job_values_without_answers_overrides(self):
         current = copy.deepcopy(self.data)
-        current["parameters"]["ENVIRONMENT"] = "production"
+        current["parameters"]["DART_DEFINES"] = {"message": "custom"}
         client = FakeClient(setup.job_xml(current))
         result = setup.build_job(client, self.data)
         self.assertEqual(result["queue_id"], 42)

@@ -18,9 +18,10 @@ import xml.etree.ElementTree as ET
 # Shared upload contract lives with the central runtime, never in an app checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import upload_settings
+from dart_defines import validate_define_file, validate_defines
+from project_layout import validate_directory
 
 CHOICES = {
-    "ENVIRONMENT": ("testing", "staging", "production"),
     "BUILD_MODE": ("debug", "release"),
     "ANDROID_ARTIFACT_TYPE": ("apk", "aab"),
     "PLATFORM": ("android", "web", "ios", "all"),
@@ -32,10 +33,10 @@ CHOICES = {
 }
 CHOICES.update(upload_settings.CHOICES)
 PARAMETERS = (
-    "APP_REPOSITORY_URL", "APP_BRANCH", "APP_CREDENTIALS_ID",
-    "ENVIRONMENT", "BUILD_MODE", "PLATFORM", "ANDROID_ARTIFACT_TYPE", "APP_NAME", "API_BASE_URL",
+    "APP_REPOSITORY_URL", "APP_BRANCH", "APP_CREDENTIALS_ID", "FLUTTER_PROJECT_DIR",
+    "BUILD_MODE", "PLATFORM", "ANDROID_ARTIFACT_TYPE", "DART_DEFINES", "DART_DEFINE_FILE",
     "ANDROID_APPLICATION_ID", "IOS_BUNDLE_ID", "ANDROID_FLAVOR", "IOS_SCHEME",
-    "LINUX_AGENT_LABEL", "MACOS_AGENT_LABEL", "FLUTTER_IMAGE",
+    "LINUX_AGENT_LABEL", "MACOS_AGENT_LABEL", "COUNTER_AGENT_LABEL", "FLUTTER_IMAGE",
     "ANDROID_RELEASE_SIGNING", "ANDROID_KEYSTORE_CREDENTIAL_ID",
     "ANDROID_STORE_PASSWORD_CREDENTIAL_ID", "ANDROID_KEY_ALIAS_CREDENTIAL_ID",
     "ANDROID_KEY_PASSWORD_CREDENTIAL_ID",
@@ -47,13 +48,25 @@ CREDENTIALS = ("APP_CREDENTIALS_ID", "IOS_P12_CREDENTIAL_ID",
                "IOS_PASSWORD_CREDENTIAL_ID", "IOS_PROFILE_CREDENTIAL_ID",
                "ANDROID_KEYSTORE_CREDENTIAL_ID", "ANDROID_STORE_PASSWORD_CREDENTIAL_ID",
                "ANDROID_KEY_ALIAS_CREDENTIAL_ID", "ANDROID_KEY_PASSWORD_CREDENTIAL_ID") + upload_settings.CREDENTIALS
+PLATFORM_FIELDS = {
+    "ANDROID_APPLICATION_ID": ("android", "all"),
+    "IOS_BUNDLE_ID": ("ios", "all"),
+    "LINUX_AGENT_LABEL": ("android", "web", "all"),
+    "MACOS_AGENT_LABEL": ("ios", "all"),
+    "FLUTTER_IMAGE": ("android", "web", "all"),
+}
 
 
-UPLOAD_DESCRIPTIONS = {
+PARAMETER_DESCRIPTIONS = {
+    "DART_DEFINE_FILE": "Optional public .env or JSON file relative to the Flutter project directory. Used together with DART_DEFINES.",
     "ANDROID_ARTIFACT_TYPE": "Android output: apk or aab. Existing jobs default to apk for debug and aab for release. Google Play requires a release AAB.",
     "ANDROID_UPLOAD_DESTINATION": "none archives only; firebase distributes to Firebase; google uploads a release AAB to Google Play.",
     "IOS_UPLOAD_DESTINATION": "none archives only; firebase distributes a signed IPA; appstore uploads to App Store Connect/TestFlight without submitting for review.",
-    "WEB_UPLOAD_DESTINATION": "none archives only; web deployment is not yet available.",
+    "WEB_UPLOAD_DESTINATION": "none archives Web ZIP only; acr builds a Web serving Docker image and pushes to Azure Container Registry.",
+    "ACR_LOGIN_SERVER": "Azure Container Registry login hostname, for example myregistry.azurecr.io; no scheme or path.",
+    "ACR_CREDENTIALS_ID": "Jenkins Username with password ID: registry username/client ID and password/client secret.",
+    "WEB_IMAGE_REPOSITORY": "Lowercase image repository path within the registry, for example team/my-web-app.",
+    "WEB_IMAGE_TAG": "Optional readable image tag prefix, at most 40 characters. CI appends source scope, reserved Web build number, commit and publication token.",
     "GOOGLE_PLAY_TRACK": "Google Play release track. Used only when Android upload destination is google.",
     "GOOGLE_PLAY_RELEASE_STATUS": "draft saves a draft release; completed rolls out to the selected track.",
     "FIREBASE_ANDROID_APP_ID": "Public Firebase Android app ID from Project settings (1:project-number:android:app-id).",
@@ -176,42 +189,55 @@ def validate(data):
     p = data["parameters"]
     # Existing answer files remain build-only until upload settings are supplied.
     if isinstance(p, dict):
+        p.setdefault("COUNTER_AGENT_LABEL", "flutter-counter")
+        for key in PLATFORM_FIELDS:
+            p.setdefault(key, "")
+        p.setdefault("FLUTTER_PROJECT_DIR", "")
+        p.setdefault("DART_DEFINES", {})
+        p.setdefault("DART_DEFINE_FILE", "")
         p.setdefault("ANDROID_ARTIFACT_TYPE", upload_settings.android_artifact_type(p))
         for key, value in upload_settings.DEFAULTS.items():
             p.setdefault(key, value)
     fields(p, PARAMETERS, "parameters")
     for key in PARAMETERS:
+        if key == "DART_DEFINES":
+            defines = p[key]
+            p[key] = validate_defines(json.dumps(defines) if isinstance(defines, dict) else defines)
+            continue
+        if key == "DART_DEFINE_FILE":
+            validate_define_file(p[key])
+            continue
+        if key in PLATFORM_FIELDS:
+            literal(p[key], key, empty=True)
+            if not p[key] and p["PLATFORM"] in PLATFORM_FIELDS[key]:
+                raise ValueError(f"{key}: required for PLATFORM={p['PLATFORM']}.")
+            continue
         literal(p[key], key, empty=key in upload_settings.DEFAULTS or key in CREDENTIALS or key in (
-            "ANDROID_FLAVOR", "IOS_SCHEME", "IOS_TEAM_ID", "IOS_PROFILE_NAME"))
+            "FLUTTER_PROJECT_DIR", "ANDROID_FLAVOR", "IOS_SCHEME", "IOS_TEAM_ID", "IOS_PROFILE_NAME"))
     for key, choices in CHOICES.items():
         if p[key] not in choices:
             raise ValueError(f"{key}: choose one of {', '.join(choices)}.")
     repository(p["APP_REPOSITORY_URL"], "APP_REPOSITORY_URL")
     ref(p["APP_BRANCH"], "APP_BRANCH", branch_only=True)
+    validate_directory(p["FLUTTER_PROJECT_DIR"])
     for key in CREDENTIALS:
         if not re.fullmatch(r"[A-Za-z0-9_.-]*", p[key]):
             raise ValueError(f"{key}: provide a Jenkins credential ID, never the credential value.")
-    for key in ("LINUX_AGENT_LABEL", "MACOS_AGENT_LABEL"):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", p[key]):
+    for key in ("LINUX_AGENT_LABEL", "MACOS_AGENT_LABEL", "COUNTER_AGENT_LABEL"):
+        if p[key] in ("built-in", "master"):
+            if key == "COUNTER_AGENT_LABEL":
+                raise ValueError("COUNTER_AGENT_LABEL: migrate the existing counter database to a dedicated counter agent.")
+            raise ValueError(f"{key}: select a build agent separate from the Jenkins controller.")
+        if p[key] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", p[key]):
             raise ValueError(f"{key}: use one literal Jenkins node label.")
-    if p["PLATFORM"] in ("ios", "all") and p["MACOS_AGENT_LABEL"] in ("built-in", "master"):
-        raise ValueError("MACOS_AGENT_LABEL: use a dedicated native macOS agent label.")
-    docker_image(p["FLUTTER_IMAGE"])
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}", p["APP_NAME"]):
-        raise ValueError("APP_NAME: use 1-80 letters, digits, spaces, dots, underscores or hyphens.")
-    try:
-        api = urllib.parse.urlsplit(p["API_BASE_URL"])
-        _ = api.port
-    except ValueError as error:
-        raise ValueError("API_BASE_URL: use a valid public HTTP(S) URL and port.") from error
-    forbidden_url_characters = (chr(96), "$", "\\", '"', "'", "<", ">")
-    if (api.scheme not in ("https", "http") or not api.hostname or api.username or api.password
-            or api.query or api.fragment or re.search(r"\s", p["API_BASE_URL"])
-            or any(char in p["API_BASE_URL"] for char in forbidden_url_characters)):
-        raise ValueError("API_BASE_URL: use a public HTTP(S) API base URL without credentials, interpolation, query or fragment.")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", p["ANDROID_APPLICATION_ID"]):
+    for key in ("LINUX_AGENT_LABEL", "MACOS_AGENT_LABEL"):
+        if p["PLATFORM"] in PLATFORM_FIELDS[key] and p[key] == p["COUNTER_AGENT_LABEL"]:
+            raise ValueError(f"{key}: select a worker separate from the dedicated counter agent.")
+    if p["FLUTTER_IMAGE"]:
+        docker_image(p["FLUTTER_IMAGE"])
+    if p["ANDROID_APPLICATION_ID"] and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", p["ANDROID_APPLICATION_ID"]):
         raise ValueError("ANDROID_APPLICATION_ID: use a dotted Android application ID.")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", p["IOS_BUNDLE_ID"]):
+    if p["IOS_BUNDLE_ID"] and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9][A-Za-z0-9-]*)+", p["IOS_BUNDLE_ID"]):
         raise ValueError("IOS_BUNDLE_ID: use a dotted Apple bundle ID.")
     for key in ("ANDROID_FLAVOR", "IOS_SCHEME"):
         if p[key] and not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", p[key]):
@@ -276,14 +302,19 @@ def job_xml(data):
         if name in CHOICES:
             parameter = child(definitions, "hudson.model.ChoiceParameterDefinition")
             child(parameter, "name", name)
-            child(parameter, "description", UPLOAD_DESCRIPTIONS.get(name, "Saved setting for this job; edit Configure to change."))
+            child(parameter, "description", PARAMETER_DESCRIPTIONS.get(name, "Saved setting for this job; edit Configure to change."))
             array = child(child(parameter, "choices", **{"class": "java.util.Arrays$ArrayList"}),
                           "a", **{"class": "string-array"})
             child(array, "string", value)
+        elif name == "DART_DEFINES":
+            parameter = child(definitions, "hudson.model.TextParameterDefinition")
+            child(parameter, "name", name)
+            child(parameter, "description", "Public Flutter compile-time defines as a JSON object of string values. Use {} for no inline defines.")
+            child(parameter, "defaultValue", json.dumps(value, indent=2))
         else:
             parameter = child(definitions, "hudson.model.StringParameterDefinition")
             child(parameter, "name", name)
-            child(parameter, "description", UPLOAD_DESCRIPTIONS.get(name, "Public setting / credential ID only. Do not enter a secret."))
+            child(parameter, "description", PARAMETER_DESCRIPTIONS.get(name, "Public setting / credential ID only. Do not enter a secret."))
             child(parameter, "defaultValue", value)
             child(parameter, "trim", "true")
     retention = child(child(properties, "jenkins.model.BuildDiscarderProperty"), "strategy",

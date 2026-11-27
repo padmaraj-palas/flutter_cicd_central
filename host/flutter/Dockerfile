@@ -20,17 +20,11 @@ RUN apt-get update && apt-get install -y \
     zip \
     xz-utils \
     ca-certificates \
-    gnupg \
+    python3 \
     build-essential \
     libglu1-mesa \
     openjdk-17-jdk \
     ruby-full \
-    && rm -rf /var/lib/apt/lists/*
-
-# Node.js 22
-RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
-    && apt-get update \
-    && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
 # Flutter
@@ -69,9 +63,6 @@ RUN sdkmanager \
 
 # Bundler
 RUN gem install bundler --version 4.0.20 --no-document
-
-# Firebase CLI
-RUN npm install -g firebase-tools@15.29.0
 
 WORKDIR /workspace
 
