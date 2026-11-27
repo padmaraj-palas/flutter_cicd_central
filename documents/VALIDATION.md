@@ -4,6 +4,10 @@ Historical results below describe their dated revisions, not current host health
 Original commands are updated where files moved; counts still describe the original
 runs. No current setup/integration result should be inferred from these records.
 
+## Pipeline build number handoff, 2026-11-27
+
+The local web job reserved 4 in SQLite before Jenkins rejected the indexed environment write. A local check using the installed Groovy sandbox transformer exercised the revised reservation loop and worker helper. It observed property writes for all three platform numbers, property reads for web and Android, and an empty number for the quality step. Seven reservation tests and three Linux worker tests passed. The Groovy upload suite stopped at its ACR credential assertion on both the original and revised Jenkinsfiles. The revised Jenkinsfile has not run on the controller.
+
 ## Same-login Mac counter, 2026-11-27
 
 The local Jenkins counter node connected over WebSocket with one exclusive executor. A disposable SQLite stream exercised from the live agent returned 41, 41 and 42 across a reservation, its retry and a new run. After the two agent launchers were renamed, both reconnected over WebSocket and macOS Background Task Management reported each requested node name enabled. Real app initialization requires the app’s historical floor. [Setup journal](MACOS_SETUP_JOURNAL.md#local-counter)
@@ -589,3 +593,7 @@ temporary nested project with a stand-in Flutter executable. The received
 arguments, web output path, success marker and source title matched the
 configuration. The iOS adapter passed Ruby syntax checking. These checks did
 not execute a live Jenkins job, a real Flutter build or a provider upload.
+
+## Mac web worker Docker PATH, 2026-11-27
+
+Live web build #5 reserved web number 5 and completed source checkout on the Mac. App configuration validation exited 127 while locating the Docker CLI. After the service PATH update, launchd showed the Docker directory and Jenkins reported the build agent online. The updated environment reached Docker Desktop 29.9.3 and resolved the configured worker image. End-to-end build verification remains pending.

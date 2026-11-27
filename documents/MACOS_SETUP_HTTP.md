@@ -324,3 +324,7 @@ The agent migration and subsequent branch correction used the existing loopback 
 | 274 | — | Unix socket | GET | Docker Desktop | `/images/flutter-ci:1.0/json` | 200 | Check that the web build image exists |
 | 275 | — | Unix socket | GET | Docker Desktop | `/volumes/flutter-pub-cache` | 404 | Check whether the worker Pub cache exists |
 | 276 | — | Unix socket | GET | Docker Desktop | `/volumes/flutter-ndk-cache` | 404 | Check whether the worker NDK cache exists |
+
+## Docker PATH repair on 27 November 2026 at 13:16 UTC+4
+
+The repair queried `GET /computer/flutter-mac-01/api/json` twice on `127.0.0.1:8080`. Both calls returned 200, first to confirm the executor was idle and then to confirm reconnection. The restarted launcher fetched `/jnlpJars/agent.jar` from the controller, and the agent log confirmed the Remoting WebSocket connection. Docker version and image inspection used the local Docker Desktop daemon. These checks used the installed CLI and local image. A per-request trace of Docker and Remoting internals was unavailable for this repair.

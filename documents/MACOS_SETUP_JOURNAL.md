@@ -46,3 +46,9 @@ The first immediate reload returned launchd error 5 while the old registration w
 ## Web build counter, 27 November 2026
 
 Web build #3 stopped during build number reservation because the counter database had not been initialized. The operator confirmed 3 as the last distributed web build number. Initialized the web counter for the configured app repository and project directory. A local SQLite integrity check passed, and the saved counter read back as 3 with zero reservations. The next reservation will be 4. This step used local files and made no HTTP requests.
+
+Build #4 persisted web number 4. The Jenkins Groovy sandbox then rejected the indexed write to `env` in the reservation stage. The run stopped before app checkout. A read-only database query confirmed the reservation. Updated the central Jenkinsfile in the local checkout to use environment properties when saving and reading platform numbers. The job still selects `flutter-linux`, while the installed build agent advertises `flutter-macos` and its service PATH omits the Docker CLI directory. This investigation used local files and made no HTTP requests.
+
+## Docker PATH on the Mac build agent, 27 November 2026
+
+Web build #5 reserved 5 and checked out the source on the Mac after its node gained the worker label. Validation exited 127 because the service could not find Docker. Checked that the executor was idle, backed up the build agent plist under `~/ci/jenkins/config-backups`, and appended `/Applications/Docker.app/Contents/Resources/bin` to its existing PATH. The first launchd bootstrap returned error 5 during unloading. Retrying after two seconds succeeded. Verified the loaded PATH, Jenkins online status and the Remoting WebSocket connection. With the updated environment, Docker client and server reported 29.9.3 and the local `flutter-ci:1.0` image resolved to Linux/amd64. No build was submitted during this repair.
